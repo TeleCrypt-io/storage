@@ -35,6 +35,7 @@ afterEach(({ task }) => {
   if (task.result?.state === "fail") testFailureObserved = true;
 });
 
+// Revoking all real profiles runs several independently bounded CLI logouts.
 afterAll(async () => {
   if (testFailureObserved) {
     const profiles = freshProfilePaths();
@@ -53,7 +54,7 @@ afterAll(async () => {
 
   await cleanupFreshProfiles();
   for (const dir of testArtifactDirs) fs.rmSync(dir, { recursive: true, force: true });
-});
+}, 300_000);
 
 function randomUser(prefix: string): string {
   // MAS enforces lowercase Matrix localparts.
