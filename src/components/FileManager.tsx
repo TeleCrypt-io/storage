@@ -621,11 +621,13 @@ export function FileManager() {
           <div className="error" data-testid="pending-upload-cleanup">
             {pendingUploads.map((target) => (
               <p key={`${target.treeId}:${target.mediaId}`}>
-                An upload did not finish. Remove its stored data before retrying.
-                {" "}
-                <button className="btn btn-sm" disabled={cleanupBusy} onClick={() => void handleCleanupUpload(target)} data-testid="cleanup-upload">
-                  Clean up upload
-                </button>
+                {target.fileId ? <>
+                  An upload did not finish. Remove its stored data before retrying.
+                  {" "}
+                  <button className="btn btn-sm" disabled={cleanupBusy} onClick={() => void handleCleanupUpload(target)} data-testid="cleanup-upload">
+                    Clean up upload
+                  </button>
+                </> : "An upload did not finish before its attachment was confirmed. Its receipt is saved; orphan cleanup is deferred until after launch."}
               </p>
             ))}
             {cleanupError && <p data-testid="upload-cleanup-error">{cleanupError}</p>}

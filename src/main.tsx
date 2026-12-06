@@ -1,3 +1,5 @@
+import { acquireStorageTabLock, showTabLockNotice } from "./lib/tabLock";
+
 async function bootstrap(): Promise<void> {
   const root = document.getElementById("root")!;
   if (window.self !== window.top) {
@@ -10,6 +12,18 @@ async function bootstrap(): Promise<void> {
     root.style.cssText = "min-height:100vh;box-sizing:border-box;padding:1rem;background:#fff;color:#000";
     heading.style.cssText = "margin:0;background:#fff;color:#000";
     root.replaceChildren(heading);
+    return;
+  }
+
+  try {
+    const lock = await acquireStorageTabLock();
+    if (lock !== "acquired") {
+      showTabLockNotice(root, lock);
+      return;
+    }
+  } catch (error) {
+    console.error("Storage tab lock failed", error);
+    showTabLockNotice(root, "error");
     return;
   }
 

@@ -6,7 +6,7 @@ Current TeleCrypt project facts and product decisions are maintained in the cano
 [`www.telecrypt.io/llms.txt`](https://www.telecrypt.io/llms.txt); this README documents the CLI commands.
 
 This package is maintained in the [`storage`](https://github.com/TeleCrypt-io/storage)
-repository under `cli/`. It has an independent lockfile and release workflow so CLI checks and
+repository under `cli/`. It has an independent lockfile and release tag so CLI checks and
 release archives remain isolated from the Web package at the repository root.
 
 The CLI runs on Linux and requires Node.js `>=24.22.1`; release tooling verifies that exact Node.js

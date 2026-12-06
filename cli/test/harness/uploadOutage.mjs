@@ -6,7 +6,7 @@ globalThis.fetch = async (input, init) => {
   const pathname = decodeURIComponent(new URL(url).pathname);
   const status = init?.method === "PUT" && pathname.includes("/state/org.matrix.msc3089.branch/")
     ? 403
-    : init?.method === "POST" && pathname.endsWith("/io.telecrypt.storage/delete_media")
+    : init?.method === "PUT" && pathname.includes("/redact/")
       ? 503
       : undefined;
   if (status) {

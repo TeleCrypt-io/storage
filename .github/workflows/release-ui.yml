@@ -33,6 +33,33 @@ jobs:
       DEPLOY_ENV: ${{ github.event_name == 'push' && 'stage' || inputs.environment || 'stage' }}
       GH_TOKEN: ${{ github.token }}
     steps:
+      - name: Require destination credentials
+        shell: bash
+        env:
+          UPCLOUD_STAGE_ACCESS_KEY_ID: ${{ env.DEPLOY_ENV == 'stage' && secrets.UPCLOUD_STAGE_ACCESS_KEY_ID || '' }}
+          UPCLOUD_STAGE_SECRET_ACCESS_KEY: ${{ env.DEPLOY_ENV == 'stage' && secrets.UPCLOUD_STAGE_SECRET_ACCESS_KEY || '' }}
+          UPCLOUD_PRODUCTION_ACCESS_KEY_ID: ${{ env.DEPLOY_ENV == 'production' && secrets.UPCLOUD_PRODUCTION_ACCESS_KEY_ID || '' }}
+          UPCLOUD_PRODUCTION_SECRET_ACCESS_KEY: ${{ env.DEPLOY_ENV == 'production' && secrets.UPCLOUD_PRODUCTION_SECRET_ACCESS_KEY || '' }}
+        run: |
+          set -euo pipefail
+          case "$DEPLOY_ENV" in
+            stage)
+              : "${UPCLOUD_STAGE_ACCESS_KEY_ID:?Stage UpCloud access key is required}"
+              : "${UPCLOUD_STAGE_SECRET_ACCESS_KEY:?Stage UpCloud secret key is required}"
+              access_key="$UPCLOUD_STAGE_ACCESS_KEY_ID"
+              secret_key="$UPCLOUD_STAGE_SECRET_ACCESS_KEY"
+              ;;
+            production)
+              : "${UPCLOUD_PRODUCTION_ACCESS_KEY_ID:?Production UpCloud access key is required}"
+              : "${UPCLOUD_PRODUCTION_SECRET_ACCESS_KEY:?Production UpCloud secret key is required}"
+              access_key="$UPCLOUD_PRODUCTION_ACCESS_KEY_ID"
+              secret_key="$UPCLOUD_PRODUCTION_SECRET_ACCESS_KEY"
+              ;;
+            *) echo 'Unknown deployment environment' >&2; exit 1 ;;
+          esac
+          echo "AWS_ACCESS_KEY_ID=$access_key" >> "$GITHUB_ENV"
+          echo "AWS_SECRET_ACCESS_KEY=$secret_key" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
@@ -87,16 +114,12 @@ jobs:
       - name: Render and publish the selected application
         shell: bash
         env:
-          UPCLOUD_ACCESS_KEY_ID: ${{ env.DEPLOY_ENV == 'stage' && secrets.UPCLOUD_STAGE_ACCESS_KEY_ID || secrets.UPCLOUD_PRODUCTION_ACCESS_KEY_ID }}
-          UPCLOUD_SECRET_ACCESS_KEY: ${{ env.DEPLOY_ENV == 'stage' && secrets.UPCLOUD_STAGE_SECRET_ACCESS_KEY || secrets.UPCLOUD_PRODUCTION_SECRET_ACCESS_KEY }}
           SOURCE_SHA: ${{ steps.selection.outputs.source_sha }}
           SOURCE_METADATA_REF: ${{ steps.selection.outputs.metadata_source_ref }}
           SOURCE_KIND: ${{ steps.selection.outputs.source_kind }}
           RELEASE_TAG: ${{ steps.selection.outputs.tag }}
         run: |
           set -euo pipefail
-          export AWS_ACCESS_KEY_ID="$UPCLOUD_ACCESS_KEY_ID"
-          export AWS_SECRET_ACCESS_KEY="$UPCLOUD_SECRET_ACCESS_KEY"
           export AWS_DEFAULT_REGION=europe-2
           export AWS_EC2_METADATA_DISABLED=true
           export AWS_CONFIG_FILE="$RUNNER_TEMP/upcloud-aws-config"

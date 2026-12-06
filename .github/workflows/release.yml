@@ -1,0 +1,52 @@
+name: Release Storage clients
+
+on:
+  push:
+    tags: [storage-web-v*, storage-cli-v*]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: storage-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Pin npm to the selected source version
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm_version="$(node -p 'require("./package.json").packageManager.replace(/^npm@/u, "")')"
+          npm install --global "npm@$npm_version"
+          test "$(npm --version)" = "$npm_version"
+
+      - name: Prepare and validate the selected release
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          bash scripts/release.sh prepare "$RELEASE_TAG"
+
+      - name: Publish and verify the GitHub release
+        run: bash scripts/release.sh publish "$RELEASE_TAG"

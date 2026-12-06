@@ -8,6 +8,7 @@ test("keeps an uploaded file recoverable through backup failure, reload, retry a
   const user = await registerE2eUser("backup_failure");
   const contexts: BrowserContext[] = [];
   const media: string[] = [];
+  const attachments: string[] = [];
   let roomId: string | undefined;
   let currentPage: Page | undefined;
   let backupAttempts = 0;
@@ -33,6 +34,10 @@ test("keeps an uploaded file recoverable through backup failure, reload, retry a
     await second.getByTestId("nav-vaults").click();
     await openVaultByName(second, "Backup recovery");
     second.on("response", async (response) => {
+      if (/\/send\/m.room.encrypted\//.test(response.url()) && response.status() === 200) {
+        const value = await response.json();
+        if (value.event_id) attachments.push(value.event_id);
+      }
       if (/\/_matrix\/media\/v3\/upload/.test(response.url()) && response.status() === 200) {
         const value = await response.json();
         if (value.content_uri) media.push(value.content_uri);
@@ -79,8 +84,10 @@ test("keeps an uploaded file recoverable through backup failure, reload, retry a
       });
       if (token) {
         const headers = { Authorization: `Bearer ${token}` };
-        if (media.length) {
-          const deleted = await currentPage.request.post("http://localhost:8008/_matrix/client/unstable/io.telecrypt.storage/delete_media", { headers, data: { media_ids: media } });
+        for (const [index, attachment] of attachments.entries()) {
+          const deleted = await currentPage.request.put(`http://localhost:8008/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/redact/${encodeURIComponent(attachment)}/cleanup-${index}`, {
+            headers, data: { "io.telecrypt.media_id": media[index]?.split("/").at(-1) },
+          });
           expect(deleted.ok()).toBe(true);
         }
         for (const action of ["leave", "forget"]) {

@@ -148,6 +148,9 @@ File uploads are limited to 128 MiB. Downloads use an atomic temporary file and 
 existing destination. Download bytes are held in memory and kept inside the command's 120-second
 cancellation boundary before installation.
 
+If an upload finishes without an acknowledged attachment event, keep its media receipt.
+Orphan cleanup is deferred until after launch; no cleanup command can remove it yet.
+
 If an upload only partially completes, its error retains acknowledged media/event IDs
 and prints the cleanup command. Reconcile or clean up that upload before uploading again.
 Cleanup can be retried if interrupted; it uses the same SDK ownership and attachment checks

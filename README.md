@@ -16,6 +16,13 @@ when present and falls back to the trusted homeserver's Matrix logout endpoint w
 If Matrix rejects the access token as unknown, Web refreshes through the discovered issuer's token
 endpoint and retries; local session state remains until logout is confirmed.
 
+Storage Web reserves one browser tab per origin before importing the application or
+opening its encryption database. Close the other tab and reload if Storage is already open.
+Browsers without Web Locks show an unsupported-browser notice before initialization.
+
+The `Release Storage clients` workflow validates and publishes annotated Web and CLI tags
+to GitHub Releases using the shared release scripts. It does not deploy the Web application.
+
 The `Deploy Storage Web` workflow publishes Storage to UpCloud Object Storage.
 Pushes to `stage` build and publish that exact commit. Manual dispatches run from `main`; Stage
 defaults to the current `stage` head, while Production requires a `storage-web-vX.Y.Z` release tag.

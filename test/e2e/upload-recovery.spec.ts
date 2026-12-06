@@ -11,7 +11,7 @@ test("partial upload survives reload and can be cleaned up after an outage", asy
   await loginViaUI(page, user);
   const vaultId = await createVault(page, "Upload recovery");
   const listing = "**/state/org.matrix.msc3089.branch/**";
-  const deletion = `${HOMESERVER}/_matrix/client/unstable/io.telecrypt.storage/delete_media`;
+  const deletion = "**/_matrix/client/v3/rooms/*/redact/*/*";
   const reject = { status: 403, contentType: "application/json", body: JSON.stringify({ errcode: "M_FORBIDDEN", error: "controlled outage" }) };
   await page.route(listing, (route) => route.fulfill(reject));
   await page.route(deletion, (route) => route.fulfill(reject));
