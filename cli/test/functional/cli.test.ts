@@ -815,6 +815,16 @@ describe("CLI", () => {
         expect(res.code).not.toBe(0);
         expect(typeof res.json.error).toBe("string");
         expect(res.json.error).not.toContain("setup-required");
+        const restored = await cliJson(
+          ["storage", "key-safe", "restore", "--key-stdin"],
+          { TELECRYPT_IO_STORAGE_HOME: dir },
+          { stdin: owner.recoveryKey },
+        );
+        expect(restored.code).toBe(0);
+        expect(restored.json).toMatchObject({ state: "ready" });
+        const logout = await cliJson(["storage", "logout"], { TELECRYPT_IO_STORAGE_HOME: dir });
+        expect(logout.code).toBe(0);
+        expect(fs.existsSync(sessionPath(dir))).toBe(false);
       },
       120000,
     );
