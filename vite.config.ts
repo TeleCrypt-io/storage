@@ -37,19 +37,7 @@ function securityPolicyPlugin(): Plugin {
       const policy = context.server
         ? contentSecurityPolicy(connectSources).replaceAll("__TELECRYPT_PUBLIC_ASSET_ORIGIN__", publicAssets.origin)
         : deploymentCspPlaceholder;
-      return {
-        html,
-        tags: [
-          {
-            tag: "meta",
-            attrs: {
-              "http-equiv": "Content-Security-Policy",
-              content: policy,
-            },
-            injectTo: "head-prepend",
-          },
-        ],
-      };
+      return html.replaceAll(deploymentCspPlaceholder, policy);
     },
     generateBundle() {
       this.emitFile({

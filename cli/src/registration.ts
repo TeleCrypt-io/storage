@@ -43,18 +43,36 @@ export class RegistrationBrowser {
     throw new StorageError("MAS registration exceeded its redirect limit");
   }
 
-  async register(username: string, password: string): Promise<void> {
+  async register(username: string, password: string, options: {
+    email?: string;
+    emailCode?: () => Promise<string>;
+  } = {}): Promise<void> {
     const form = await this.request("/register");
     if (form.url.pathname !== "/register/password") throw new StorageError("MAS did not offer password registration");
-    const step = await this.request(form.url.href, {
-      csrf: csrfToken(form.html), username, password, password_confirm: password,
-      email: "", accept_terms: "on",
-    });
-    if (!/^\/register\/steps\/[^/]+\/display-name$/u.test(step.url.pathname)) {
-      throw new StorageError("MAS rejected registration or requires an additional registration step");
+    const { document } = parseHTML(form.html);
+    if (document.querySelector('input[name="email"][required]') && !options.email) {
+      throw new StorageError("MAS requires an email address; supply --email");
     }
-    const finished = await this.request(step.url.href, { csrf: csrfToken(step.html), action: "skip" }, true);
-    if (!["/", "/welcome"].includes(finished.url.pathname)) throw new StorageError("MAS registration did not complete");
+    let step = await this.request(form.url.href, {
+      csrf: csrfToken(form.html), username, password, password_confirm: password,
+      email: options.email ?? "", accept_terms: "on",
+    }, true);
+    for (let count = 0; count < 3; count++) {
+      if (["/", "/welcome"].includes(step.url.pathname)) return;
+      if (/^\/register\/steps\/[^/]+\/verify-email$/u.test(step.url.pathname)) {
+        if (!options.emailCode) throw new StorageError("MAS requires email verification; supply an email code");
+        const code = (await options.emailCode()).trim();
+        if (!/^\d{6}$/u.test(code)) throw new StorageError("MAS email verification code must be six digits");
+        const verified = await this.request(step.url.href, { csrf: csrfToken(step.html), code }, true);
+        if (verified.url.pathname === step.url.pathname) throw new StorageError("MAS rejected the email verification code");
+        step = verified;
+      } else if (/^\/register\/steps\/[^/]+\/display-name$/u.test(step.url.pathname)) {
+        step = await this.request(step.url.href, { csrf: csrfToken(step.html), action: "skip" }, true);
+      } else {
+        throw new StorageError("MAS rejected registration or requires an additional registration step");
+      }
+    }
+    if (!["/", "/welcome"].includes(step.url.pathname)) throw new StorageError("MAS registration did not complete");
   }
 
   async approve(userCode: string): Promise<void> {

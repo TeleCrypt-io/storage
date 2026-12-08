@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import "fake-indexeddb/auto";
+import { createInterface } from "node:readline/promises";
 import { Console } from "node:console";
 import { realpathSync } from "node:fs";
 import * as path from "node:path";
@@ -303,6 +304,8 @@ program
   .requiredOption("--server-name <name>", "Canonical Matrix server name")
   .requiredOption("--credentials-file <path>", "New private file for the generated account password")
   .option("--username <localpart>", "Account localpart (default: randomly generated)")
+  .option("--email <address>", "Email address for MAS registration")
+  .option("--email-code <code>", "Emailed six-digit verification code; use - to read from stdin")
   .action(async (opts, command: Command) => {
     await runAction(command, async (signal): Promise<CommandResult> => {
       const credentials = registrationCredentials(opts.username);
@@ -315,7 +318,16 @@ program
           savedTo = writeRecoveryKeyFile(opts.credentialsFile, JSON.stringify({
             ...credentials, homeserver: opts.homeserver, serverName: opts.serverName,
           }), "Account credentials");
-          await browser.register(credentials.username, credentials.password);
+          await browser.register(credentials.username, credentials.password, {
+            email: opts.email,
+            emailCode: async () => {
+              if (opts.emailCode && opts.emailCode !== "-") return opts.emailCode;
+              if (!process.stdin.isTTY && opts.emailCode !== "-") throw new StorageError("Email verification requires --email-code or --email-code - for stdin");
+              const reader = createInterface({ input: process.stdin, output: process.stderr, terminal: false });
+              try { return await reader.question("Email verification code: ", { signal }); }
+              finally { reader.close(); }
+            },
+          });
         },
         onVerification: async ({ userCode }) => browser.approve(userCode),
       }, signal);

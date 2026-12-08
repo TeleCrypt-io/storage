@@ -213,3 +213,8 @@ account/device identifiers and the password-file path. Use `storage login` for a
 Cancelled uploads with only an acknowledged media URI can be discarded with
 `telecrypt-io storage file cleanup-upload <treeId> <mediaId>`; include the attachment event ID
 when one was acknowledged. Cleanup uses the uploader's ordinary Matrix credential.
+
+Registration accepts `--email <address>`. When MAS asks to verify it, enter the emailed code at
+its prompt, provide `--email-code <code>`, or use `--email-code -` to read the code from stdin.
+Email-optional servers continue to work without these options. MAS owns verification and rejects
+invalid codes; the CLI does not create an alternate registration or email service.
