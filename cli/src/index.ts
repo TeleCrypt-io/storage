@@ -25,6 +25,7 @@ import { logoutProfile } from "./logout.js";
 import { cancellationExitCode, installCancellationHandlers } from "./cancellation.js";
 import { scheduleBoundedNormalExit } from "./processExit.js";
 import { readBoundedInput, writeDownload } from "./fileTransfer.js";
+import { registrationBrowser, registrationCredentials } from "./registration.js";
 import { readRecoveryKey } from "./recoveryInput.js";
 import {
   confirmRecoveryKeyWasSaved,
@@ -293,6 +294,35 @@ program
   .configureOutput({
     writeErr: writeCommanderDiagnostic,
     outputError: (message, write) => write(message),
+  });
+
+program
+  .command("register")
+  .description("Create a TeleCrypt account directly with MAS and save its authenticated profile")
+  .requiredOption("--homeserver <url>", "Matrix homeserver base URL")
+  .requiredOption("--server-name <name>", "Canonical Matrix server name")
+  .requiredOption("--credentials-file <path>", "New private file for the generated account password")
+  .option("--username <localpart>", "Account localpart (default: randomly generated)")
+  .action(async (opts, command: Command) => {
+    await runAction(command, async (signal): Promise<CommandResult> => {
+      const credentials = registrationCredentials(opts.username);
+      const browser = await registrationBrowser(opts.homeserver, opts.serverName, signal);
+      let savedTo: string | undefined;
+      const session = await loginAndInitialize(opts.homeserver, opts.serverName, {
+        openBrowser: false,
+        beforeLogin: async () => {
+          savedTo = writeRecoveryKeyFile(opts.credentialsFile, JSON.stringify({
+            ...credentials, homeserver: opts.homeserver, serverName: opts.serverName,
+          }), "Account credentials");
+          await browser.register(credentials.username, credentials.password);
+        },
+        onVerification: async ({ userCode }) => browser.approve(userCode),
+      }, signal);
+      return {
+        json: { userId: session.userId, deviceId: session.deviceId, homeserver: session.homeserver, credentialsFile: savedTo },
+        text: `Registered ${safeOutputField(session.userId)}. Password saved to ${safeOutputField(savedTo)}; authenticated profile saved.`,
+      };
+    });
   });
 
 const storage = program

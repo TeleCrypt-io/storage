@@ -25,7 +25,7 @@ export default defineConfig({
   preserveOutput: "always",
   use: {
     baseURL: "http://localhost:5173",
-    trace: "on",
+    trace: process.env.HARNESS_SECRET_FREE_EVIDENCE === "1" ? "off" : "on",
   },
   webServer: {
     command: "npx vite --mode e2e --port 5173 --strictPort",

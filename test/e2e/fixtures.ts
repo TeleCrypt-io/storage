@@ -45,6 +45,7 @@ export const test = base.extend<E2eTestFixtures>({
 
     const stopTraces = async (): Promise<unknown[]> => {
       const errors: unknown[] = [];
+      if (process.env.HARNESS_SECRET_FREE_EVIDENCE === "1") return errors;
       for (const tracked of contexts) {
         if (tracked.traceAttempted) continue;
         tracked.traceAttempted = true;

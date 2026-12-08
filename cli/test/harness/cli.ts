@@ -139,7 +139,7 @@ function writeCaptureBytes(descriptor: number, chunk: Buffer): void {
 
 function captureWrite(capture: CliOutputCapture, descriptor: number, stream: string, chunk: Buffer): Error | undefined {
   try {
-    writeCaptureBytes(descriptor, chunk);
+    writeCaptureBytes(descriptor, process.env.HARNESS_SECRET_FREE_EVIDENCE === "1" ? Buffer.from("[omitted]\n") : chunk);
   } catch (error) {
     const failure = new Error(`CLI subprocess ${stream} capture write failed`, { cause: error });
     capture.failures.push(failure);

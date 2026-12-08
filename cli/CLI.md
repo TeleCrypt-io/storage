@@ -149,7 +149,7 @@ existing destination. Download bytes are held in memory and kept inside the comm
 cancellation boundary before installation.
 
 If an upload finishes without an acknowledged attachment event, keep its media receipt.
-Orphan cleanup is deferred until after launch; no cleanup command can remove it yet.
+Use `telecrypt-io storage file cleanup-upload <treeId> <mediaId>` to discard it with your normal Matrix session.
 
 If an upload only partially completes, its error retains acknowledged media/event IDs
 and prints the cleanup command. Reconcile or clean up that upload before uploading again.
@@ -198,3 +198,18 @@ TELECRYPT_IO_STORAGE_HOME=$A2 telecrypt-io storage login --homeserver https://ba
 cat "$KEY_BACKUP_PATH/alice-recovery-key" | TELECRYPT_IO_STORAGE_HOME=$A2 telecrypt-io storage key-safe restore --key-stdin --json
 TELECRYPT_IO_STORAGE_HOME=$A2 telecrypt-io storage file download "$VAULT_ID" '$...' ./recovered.pdf --json
 ```
+
+## Headless account registration
+
+`telecrypt-io register --homeserver https://backend.telecrypt.io --server-name telecrypt.io --credentials-file ./account.json`
+
+Creates a service-wide TeleCrypt account directly through MAS public registration and OAuth,
+without a browser or administrative credentials. `--username <localpart>` optionally selects a
+username; otherwise one is generated. The generated password is saved in a new mode-0600 file
+before registration begins. Keep that file if registration fails: the named account may already
+exist. The authenticated session uses the normal private CLI profile. `--json` returns only
+account/device identifiers and the password-file path. Use `storage login` for an existing account.
+
+Cancelled uploads with only an acknowledged media URI can be discarded with
+`telecrypt-io storage file cleanup-upload <treeId> <mediaId>`; include the attachment event ID
+when one was acknowledged. Cleanup uses the uploader's ordinary Matrix credential.

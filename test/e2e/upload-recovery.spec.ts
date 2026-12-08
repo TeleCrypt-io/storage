@@ -52,3 +52,38 @@ test("partial upload survives reload and can be cleaned up after an outage", asy
   await page.getByTestId("logout").click();
   await expect(page.getByTestId("oidc-login")).toBeEnabled();
 });
+
+test("cleans up acknowledged media when the attachment was rejected", async ({ page }) => {
+  const user = await registerE2eUser("e2e_orphan_cleanup");
+  await loginViaUI(page, user);
+  const vaultId = await createVault(page, "Orphan recovery");
+  await page.route("**/send/m.room.encrypted/**", (route) => route.fulfill({
+    status: 403, contentType: "application/json", body: JSON.stringify({ errcode: "M_FORBIDDEN", error: "attachment rejected" }),
+  }));
+  await page.getByTestId("file-input").setInputFiles({ name: "orphan.txt", mimeType: "text/plain", buffer: Buffer.from("orphan upload") });
+  await expect(page.getByTestId("cleanup-upload")).toBeEnabled();
+  const { session, receipt } = await page.evaluate(() => {
+    const session = JSON.parse(sessionStorage.getItem("telecrypt-io-ui:session")!) as Session;
+    const key = `telecrypt-io-ui:pending-uploads:${JSON.stringify([session.homeserver, session.userId])}`;
+    return { session, receipt: (JSON.parse(localStorage.getItem(key)!) as PendingUpload[])[0] };
+  });
+  expect(receipt.treeId).toBe(vaultId);
+  expect(receipt.fileId).toBeUndefined();
+  const media = new URL(receipt.mediaId);
+  const mediaUrl = `${HOMESERVER}/_matrix/client/v1/media/download/${media.host}${media.pathname}`;
+  const headers = { Authorization: `Bearer ${session.accessToken}` };
+  expect((await fetch(mediaUrl, { headers })).status).toBe(200);
+  await page.getByTestId("cleanup-upload").click();
+  await expect(page.getByTestId("pending-upload-cleanup")).not.toBeVisible();
+  expect((await fetch(mediaUrl, { headers })).status).toBe(404);
+  await page.unroute("**/send/m.room.encrypted/**");
+  await page.reload();
+  await expect(page.getByTestId("nav-vaults")).toBeEnabled({ timeout: 60_000 });
+  await page.getByTestId("nav-vaults").click();
+  await expect(page.getByTestId("pending-upload-cleanup")).not.toBeVisible();
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.locator(`[data-testid="vault-item"][data-vault-id="${vaultId}"]`).getByTestId("delete-vault").click();
+  await expect(page.getByTestId("no-vaults")).toBeVisible();
+  await page.getByTestId("logout").click();
+  await expect(page.getByTestId("oidc-login")).toBeEnabled();
+});

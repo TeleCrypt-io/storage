@@ -154,7 +154,7 @@ describe("encrypted mutations and backup settlement", () => {
     expect(mocks.markBackupWorkPending).not.toHaveBeenCalled();
   });
 
-  it.each([undefined, "$attachment"])("retains upload receipts and offers cleanup only with an attachment event %s", async (fileId) => {
+  it.each([undefined, "$attachment"])("retains upload receipts and offers cleanup with or without an attachment event %s", async (fileId) => {
     const treeId = "!vault:example.test";
     const mediaId = "mxc://example.test/uploaded";
     const completedIds = fileId ? [mediaId, fileId] : [mediaId];
@@ -173,7 +173,7 @@ describe("encrypted mutations and backup settlement", () => {
     if (fileId) {
       expect(JSON.parse(stderr).error).toContain(`telecrypt-io storage file cleanup-upload '${treeId}' '${mediaId}' '${fileId}'`);
     } else {
-      expect(JSON.parse(stderr).error).not.toContain("cleanup-upload");
+      expect(JSON.parse(stderr).error).toContain(`telecrypt-io storage file cleanup-upload '${treeId}' '${mediaId}'`);
     }
     expect(mocks.waitForKeyBackup).not.toHaveBeenCalled();
     expect(mocks.close).toHaveBeenCalledTimes(1);

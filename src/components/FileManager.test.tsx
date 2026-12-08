@@ -682,7 +682,7 @@ describe("FileManager refresh identity", () => {
     expect(loadPendingUploads(session)).toEqual([]);
   });
 
-  it("retains an orphan receipt and explains deferred cleanup without offering a deletion", async () => {
+  it("cleans up an orphan receipt without an attachment event", async () => {
     const storage = fakeStorage("orphan");
     const session = {
       homeserver: "http://localhost:8008", userId: "@alice:localhost:8008",
@@ -692,10 +692,14 @@ describe("FileManager refresh identity", () => {
     window.localStorage.setItem(`telecrypt-io-ui:pending-uploads:${JSON.stringify([session.homeserver, session.userId])}`, JSON.stringify([receipt]));
     useStorageMock.mockReturnValue({ storage, session } as never);
     render(<FileManager />);
-    expect(await screen.findByTestId("pending-upload-cleanup")).toHaveTextContent("orphan cleanup is deferred until after launch");
-    expect(screen.queryByTestId("cleanup-upload")).not.toBeInTheDocument();
-    expect(core.cleanupFileUpload).not.toHaveBeenCalled();
-    expect(loadPendingUploads(session)).toEqual([receipt]);
+    const user = userEvent.setup();
+    await user.click(await screen.findByTestId("cleanup-upload"));
+    await waitFor(() => expect(core.cleanupFileUpload).toHaveBeenCalledWith(
+      storage, receipt.treeId, receipt.mediaId, undefined,
+      expect.any(Object),
+    ));
+    await waitFor(() => expect(screen.queryByTestId("pending-upload-cleanup")).not.toBeInTheDocument());
+    expect(loadPendingUploads(session)).toEqual([]);
   });
 
   it("saves late partial-upload receipts to the original account after logout", async () => {

@@ -8,6 +8,7 @@ import { expectedMatrixServerName } from "./topology.js";
 export { expectedMatrixServerName } from "./topology.js";
 
 export interface Session {
+  expiresIn?: number;
   homeserver: string;
   userId: string;
   /** Canonical Matrix server-name binding for the persisted user identity. */

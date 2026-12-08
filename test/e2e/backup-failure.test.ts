@@ -21,7 +21,9 @@ test("keeps an uploaded file recoverable through backup failure, reload, retry a
   try {
     const first = await newPage();
     const recoveryKey = await loginViaUI(first, user);
-    await writeFile(testInfo.outputPath("account.json"), JSON.stringify({ user, recoveryKey }), { mode: 0o600 });
+    if (process.env.HARNESS_SECRET_FREE_EVIDENCE !== "1") {
+      await writeFile(testInfo.outputPath("account.json"), JSON.stringify({ user, recoveryKey }), { mode: 0o600 });
+    }
     roomId = await createVault(first, "Backup recovery");
     await first.getByTestId("logout").click();
     await expect(first.getByTestId("oidc-login")).toBeVisible();

@@ -157,7 +157,8 @@ export function tryOpenBrowser(url: string): void {
 export interface DeviceCodeLoginHooks {
   /** Called once the device+user code is known, before polling begins —
    * the caller (CLI command) prints it and attempts to open the browser. */
-  onVerification: (info: { verificationUri: string; verificationUriComplete?: string; userCode: string }) => void;
+  onVerification: (info: { verificationUri: string; verificationUriComplete?: string; userCode: string }) => void | Promise<void>;
+  beforeLogin?: () => Promise<void>;
   /** Suppresses the optional best-effort browser launch for headless users. */
   openBrowser?: boolean;
 }
@@ -217,7 +218,7 @@ export async function runDeviceCodeLogin(
   if (signal?.aborted) throw new StorageError("OIDC operation cancelled");
   const verificationUri = session.verification_uri;
   const verificationUriComplete = session.verification_uri_complete;
-  hooks.onVerification({
+  await hooks.onVerification({
     verificationUri,
     verificationUriComplete,
     userCode: session.user_code,
@@ -290,6 +291,7 @@ export async function runDeviceCodeLogin(
     }
 
     return {
+      expiresIn: result.expires_in,
       homeserver: trustedHomeserver,
       userId,
       matrixServerName,

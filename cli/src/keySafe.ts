@@ -57,10 +57,10 @@ export async function requireReadyKeySafe(opened: OpenedStorage): Promise<void> 
 }
 
 /** Create a new private file and refuse replacement, including symlinks. */
-export function writeRecoveryKeyFile(outputPath: string, recoveryKey: string): string {
+export function writeRecoveryKeyFile(outputPath: string, recoveryKey: string, label = "Recovery Key"): string {
   const target = path.resolve(outputPath);
   if (path.basename(target) === "" || path.basename(target) === "." || path.basename(target) === "..") {
-    throw new StorageError("Recovery Key output must name a file");
+    throw new StorageError(`${label} output must name a file`);
   }
 
   let descriptor: number | undefined;
@@ -90,9 +90,9 @@ export function writeRecoveryKeyFile(outputPath: string, recoveryKey: string): s
       }
     }
     if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-      throw new StorageError("Recovery Key output already exists; choose a new path", { cause: error });
+      throw new StorageError(`${label} output already exists; choose a new path`, { cause: error });
     }
-    throw new StorageError("Recovery Key could not be saved to the requested file", { cause: error });
+    throw new StorageError(`${label} could not be saved to the requested file`, { cause: error });
   }
 }
 

@@ -75,7 +75,7 @@ export function safeErrorMessage(error: unknown): string {
 
 function uploadCleanupCommand(error: MutationPartialError): string | undefined {
   const treeId = error.treeId;
-  if (error.operation !== "file upload" || !treeId || !error.completedIds[0]?.startsWith("mxc://") || !error.completedIds[1]) return undefined;
+  if (error.operation !== "file upload" || !treeId || !error.completedIds[0]?.startsWith("mxc://")) return undefined;
   const args = [treeId, ...error.completedIds].map((arg) => `'${arg.replaceAll("'", "'\\''")}'`);
   return `telecrypt-io storage file cleanup-upload ${args.join(" ")}`;
 }

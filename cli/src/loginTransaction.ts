@@ -39,6 +39,7 @@ export async function loginAndInitialize(
     try {
       assertFreshProfileUnlocked(dir, lock);
       profilePreflightComplete = true;
+      await hooks.beforeLogin?.();
       session = await runDeviceCodeLogin(homeserver, serverName, hooks, signal);
       writeSessionUnlocked(session, dir, lock);
       sessionPersisted = true;

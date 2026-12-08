@@ -1,6 +1,6 @@
 {
   "name": "@telecrypt-io/storage-cli",
-  "version": "0.4.30",
+  "version": "0.4.31",
   "private": true,
   "license": "BUSL-1.1",
   "type": "module",
@@ -20,7 +20,9 @@
     "@telecrypt-io/storage",
     "commander",
     "fake-indexeddb",
-    "matrix-js-sdk"
+    "matrix-js-sdk",
+    "tough-cookie",
+    "linkedom"
   ],
   "engines": {
     "node": ">=24.22.1"
@@ -33,10 +35,12 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "@telecrypt-io/storage": "0.11.0",
+    "@telecrypt-io/storage": "0.11.2",
     "commander": "15.0.0",
     "fake-indexeddb": "6.2.5",
-    "matrix-js-sdk": "42.4.0"
+    "linkedom": "0.18.15",
+    "matrix-js-sdk": "42.4.0",
+    "tough-cookie": "6.1.0"
   },
   "devDependencies": {
     "@types/node": "24.13.3",
