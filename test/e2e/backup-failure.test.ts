@@ -35,6 +35,16 @@ test("keeps an uploaded file recoverable through backup failure, reload, retry a
     await restoreRecoveryKey(second, recoveryKey!);
     await second.getByTestId("nav-vaults").click();
     await openVaultByName(second, "Backup recovery");
+    await second.route("**/send/m.room.encrypted/**", async (route) => {
+      const response = await route.fetch();
+      if (response.status() === 200) attachments.push((await response.json()).event_id);
+      await route.fulfill({ response });
+    });
+    await second.route("**/_matrix/media/v3/upload**", async (route) => {
+      const response = await route.fetch();
+      if (response.status() === 200) media.push((await response.json()).content_uri);
+      await route.fulfill({ response });
+    });
     await second.route("**/_matrix/client/v3/room_keys/keys**", async (route) => {
       if (route.request().method() === "PUT") {
         backupAttempts++;
@@ -42,15 +52,7 @@ test("keeps an uploaded file recoverable through backup failure, reload, retry a
       } else await route.continue();
     });
     const bytes = Buffer.from("a committed upload must remain recoverable");
-    const attachmentSent = second.waitForResponse((response) =>
-      /\/send\/m.room.encrypted\//.test(response.url()) && response.status() === 200,
-    ).then(async (response) => attachments.push((await response.json()).event_id));
-    const mediaUploaded = second.waitForResponse((response) =>
-      /\/_matrix\/media\/v3\/upload/.test(response.url()) && response.status() === 200,
-    ).then(async (response) => media.push((await response.json()).content_uri));
-    await Promise.all([
-      uploadFile(second, "saved-once.txt", "text/plain", bytes), attachmentSent, mediaUploaded,
-    ]);
+    await uploadFile(second, "saved-once.txt", "text/plain", bytes);
     await expect(second.getByTestId("file-input")).toBeDisabled();
     await second.getByTestId("logout").click();
     await expect(second.getByTestId("shell-error")).toContainText("Keep this tab open", { timeout: 60000 });
