@@ -12,9 +12,11 @@ test("partial upload survives reload and can be cleaned up after an outage", asy
   const vaultId = await createVault(page, "Upload recovery");
   const listing = "**/state/org.matrix.msc3089.branch/**";
   const deletion = "**/_matrix/client/v3/rooms/*/redact/*/*";
+  const mediaDeletion = "**/_matrix/client/unstable/io.telecrypt/media/*";
   const reject = { status: 403, contentType: "application/json", body: JSON.stringify({ errcode: "M_FORBIDDEN", error: "controlled outage" }) };
   await page.route(listing, (route) => route.fulfill(reject));
   await page.route(deletion, (route) => route.fulfill(reject));
+  await page.route(mediaDeletion, (route) => route.fulfill(reject));
   await page.getByTestId("file-input").setInputFiles({ name: "partial.txt", mimeType: "text/plain", buffer: Buffer.from("recover this upload") });
   await expect(page.getByTestId("cleanup-upload")).toBeEnabled();
   const { session, receipt } = await page.evaluate(() => {
@@ -37,6 +39,7 @@ test("partial upload survives reload and can be cleaned up after an outage", asy
   await expect(page.getByTestId("cleanup-upload")).toBeEnabled();
   await page.unroute(listing);
   await page.unroute(deletion);
+  await page.unroute(mediaDeletion);
   await page.getByTestId("cleanup-upload").click();
   await expect(page.getByTestId("pending-upload-cleanup")).not.toBeVisible();
   expect((await fetch(mediaUrl, { headers })).status).toBe(404);
