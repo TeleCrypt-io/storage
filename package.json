@@ -19,7 +19,7 @@
     "e2e": "playwright test"
   },
   "dependencies": {
-    "@telecrypt-io/storage": "0.11.2",
+    "@telecrypt-io/storage": "0.11.3",
     "buffer": "6.0.3",
     "react": "19.2.8",
     "react-dom": "19.2.8"

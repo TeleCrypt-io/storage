@@ -159,6 +159,8 @@ export interface DeviceCodeLoginHooks {
    * the caller (CLI command) prints it and attempts to open the browser. */
   onVerification: (info: { verificationUri: string; verificationUriComplete?: string; userCode: string }) => void | Promise<void>;
   beforeLogin?: () => Promise<void>;
+  /** Registration binds OAuth to the account that was just created. */
+  expectedUserId?: string;
   /** Suppresses the optional best-effort browser launch for headless users. */
   openBrowser?: boolean;
 }

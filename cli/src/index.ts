@@ -310,6 +310,7 @@ program
       let savedTo: string | undefined;
       const session = await loginAndInitialize(opts.homeserver, opts.serverName, {
         openBrowser: false,
+        expectedUserId: `@${credentials.username}:${opts.serverName}`,
         beforeLogin: async () => {
           savedTo = writeRecoveryKeyFile(opts.credentialsFile, JSON.stringify({
             ...credentials, homeserver: opts.homeserver, serverName: opts.serverName,

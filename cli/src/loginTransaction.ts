@@ -41,6 +41,9 @@ export async function loginAndInitialize(
       profilePreflightComplete = true;
       await hooks.beforeLogin?.();
       session = await runDeviceCodeLogin(homeserver, serverName, hooks, signal);
+      if (hooks.expectedUserId && session.userId !== hooks.expectedUserId) {
+        throw new StorageError("registration authenticated a different account");
+      }
       writeSessionUnlocked(session, dir, lock);
       sessionPersisted = true;
       opened = await initStorageForNewSession(session, dir, lock, signal);

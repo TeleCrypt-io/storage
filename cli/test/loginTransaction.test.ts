@@ -110,6 +110,22 @@ describe("fenced login transaction", () => {
     lock.release();
   });
 
+  it("revokes a registration session for a different account before initialization", async () => {
+    const dir = profileDir();
+    mocks.runDeviceCodeLogin.mockResolvedValue(SESSION);
+    mocks.requestServerLogout.mockResolvedValue(undefined);
+    await expect(loginAndInitialize(SESSION.homeserver, SESSION.matrixServerName, {
+      onVerification: vi.fn(), expectedUserId: "@registered:telecrypt.io",
+    })).rejects.toThrow("server session was revoked");
+    expect(mocks.initStorageForNewSession).not.toHaveBeenCalled();
+    expect(mocks.requestServerLogout).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: SESSION.userId, accessToken: SESSION.accessToken }),
+      undefined, expect.any(AbortSignal), expect.any(Function),
+    );
+    expect(fs.existsSync(sessionPath(dir))).toBe(false);
+    expect(fs.existsSync(pendingSessionPath(dir))).toBe(false);
+  });
+
   it("retains the exact new session when revocation cannot be confirmed", async () => {
     const dir = profileDir();
     mocks.runDeviceCodeLogin.mockResolvedValue(SESSION);
