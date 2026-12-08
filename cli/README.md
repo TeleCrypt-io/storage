@@ -1,6 +1,6 @@
-# TeleCrypt.io Storage CLI
+# TeleCrypt.io CLI
 
-The command-line interface for TeleCrypt.io end-to-end encrypted Matrix storage.
+The command-line interface for TeleCrypt.io account registration and end-to-end encrypted Matrix storage.
 
 Current TeleCrypt project facts and product decisions are maintained in the canonical
 [`www.telecrypt.io/llms.txt`](https://www.telecrypt.io/llms.txt); this README documents the CLI commands.
@@ -33,7 +33,12 @@ This installs the `telecrypt-io` executable. The library source is in
 
 ## Usage
 
-The CLI supports MAS/OIDC device authorization only; it never sends a Matrix login password.
+Create a TeleCrypt account without a browser using
+`telecrypt-io register --homeserver https://backend.telecrypt.io --server-name telecrypt.io --credentials-file ./account.json`.
+The generated password stays in that new private file, and the authenticated session stays in the CLI profile.
+See [the command reference](./CLI.md#headless-account-registration) for registration and recovery options.
+
+Account sessions use MAS/OIDC device authorization; passwords are entered only into MAS registration and authentication flows.
 The Decryption Key Safe must be set up and its Recovery Key preserved before using Storage. A new
 client login to an existing account must restore the Safe first. See the [canonical CLI reference](./CLI.md)
 for commands, profile handling, JSON output, sharing, file operations, and Safe setup/restoration.

@@ -31,6 +31,8 @@ function sanitizeStartupDiagnostic(value: string): string {
 }
 
 const EXPECTED_LOCAL_CONSOLE = [
+  // These upstream default-push-rule warnings do not affect encryption or storage.
+  /^Missing default global override push rule \.m\.rule\.(?:contains_display_name|roomnotif) \(http:\/\/localhost:5173\/@vite\/client\)$/,
   /^Applying inline style violates .* \(http:\/\/localhost:5173\/@vite\/client\)$/,
   /^Failed to load resource: net::ERR_SSL_PROTOCOL_ERROR \(https:\/\/localhost:8008\/\.well-known\/matrix\/client\)$/,
   /^Failed to load resource: the server responded with a status of 404 \(Not Found\) \(http:\/\/localhost:8008\/_matrix\/client\/v3\/room_keys\/version\)$/,

@@ -25,7 +25,7 @@ test("multi-participant share: userA and userB exchange a file", async ({ contex
   const pageB = await contextB.newPage();
   const consoleA = auditConsole(pageA);
   const consoleB = auditConsole(pageB, [
-    /^Failed to load resource: the server responded with a status of 403 \(Forbidden\) \(http:\/\/localhost:8008\/_matrix\/client\/v3\/rooms\/![^/]+%3Alocalhost%3A8008\/members\)$/,
+    /^Failed to load resource: the server responded with a status of 403 \(Forbidden\) \(http:\/\/localhost:8008\/_matrix\/client\/v3\/rooms\/![^/]+\/members\)$/,
     // Matrix offers the encrypted history only after the reader joins; before
     // that, the SDK reports that these earlier events are unavailable.
     /^WARN matrix_sdk_crypto::machine: Failed to decrypt a room event: Can't find the room key to decrypt the event/,
