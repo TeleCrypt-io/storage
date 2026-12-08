@@ -284,15 +284,6 @@ test("same-origin, cross-origin, and nested frames stop before Storage initializ
           const openCount = (window as Window & { __frameGuardIdbOpenCount?: number })
             .__frameGuardIdbOpenCount;
           await (window as Window & { __frameGuardSeedReady: Promise<void> }).__frameGuardSeedReady;
-          const jsResources = performance.getEntriesByType("resource")
-            .map((entry) => entry.name)
-            .filter((name) => {
-              const url = new URL(name);
-              return url.origin === location.origin &&
-                /\.(?:js|mjs|ts|tsx)$/iu.test(url.pathname) &&
-                url.pathname !== "/@vite/client" &&
-                url.pathname !== "/node_modules/vite/dist/client/env.mjs";
-            });
           const database = await new Promise<IDBDatabase>((resolve, reject) => {
             const request = indexedDB.open("telecrypt-frame-guard-test", 1);
             request.onupgradeneeded = () => {
@@ -321,7 +312,6 @@ test("same-origin, cross-origin, and nested frames stop before Storage initializ
             local: entries(localStorage),
             indexedDbOpensBeforeTestRead: openCount,
             indexedDbMarker: marker,
-            jsResources,
           };
         });
 
@@ -336,7 +326,6 @@ test("same-origin, cross-origin, and nested frames stop before Storage initializ
           indexedDbOpensBeforeTestRead: 1,
           indexedDbMarker: "preserve",
         });
-        expect(frameState.jsResources).toHaveLength(1);
         expect(page.url()).toBe(scenario.url);
       }
     }

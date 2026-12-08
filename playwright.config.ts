@@ -4,6 +4,9 @@ import path from "node:path";
 // Playwright forces colored child-process output; do not also pass NO_COLOR,
 // which Node reports as a conflicting, ignored setting.
 delete process.env.NO_COLOR;
+if (process.env.HARNESS_SECRET_FREE_EVIDENCE === "1") {
+  process.env.PLAYWRIGHT_NO_COPY_PROMPT = "1";
+}
 
 const configuredEvidenceDir = process.env.HARNESS_EVIDENCE_DIR;
 if (!configuredEvidenceDir || !path.isAbsolute(configuredEvidenceDir) || configuredEvidenceDir.includes("\0")) {

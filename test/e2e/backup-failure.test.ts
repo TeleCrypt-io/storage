@@ -35,16 +35,6 @@ test("keeps an uploaded file recoverable through backup failure, reload, retry a
     await restoreRecoveryKey(second, recoveryKey!);
     await second.getByTestId("nav-vaults").click();
     await openVaultByName(second, "Backup recovery");
-    second.on("response", async (response) => {
-      if (/\/send\/m.room.encrypted\//.test(response.url()) && response.status() === 200) {
-        const value = await response.json();
-        if (value.event_id) attachments.push(value.event_id);
-      }
-      if (/\/_matrix\/media\/v3\/upload/.test(response.url()) && response.status() === 200) {
-        const value = await response.json();
-        if (value.content_uri) media.push(value.content_uri);
-      }
-    });
     await second.route("**/_matrix/client/v3/room_keys/keys**", async (route) => {
       if (route.request().method() === "PUT") {
         backupAttempts++;
@@ -52,7 +42,15 @@ test("keeps an uploaded file recoverable through backup failure, reload, retry a
       } else await route.continue();
     });
     const bytes = Buffer.from("a committed upload must remain recoverable");
-    await uploadFile(second, "saved-once.txt", "text/plain", bytes);
+    const attachmentSent = second.waitForResponse((response) =>
+      /\/send\/m.room.encrypted\//.test(response.url()) && response.status() === 200,
+    ).then(async (response) => attachments.push((await response.json()).event_id));
+    const mediaUploaded = second.waitForResponse((response) =>
+      /\/_matrix\/media\/v3\/upload/.test(response.url()) && response.status() === 200,
+    ).then(async (response) => media.push((await response.json()).content_uri));
+    await Promise.all([
+      uploadFile(second, "saved-once.txt", "text/plain", bytes), attachmentSent, mediaUploaded,
+    ]);
     await expect(second.getByTestId("file-input")).toBeDisabled();
     await second.getByTestId("logout").click();
     await expect(second.getByTestId("shell-error")).toContainText("Keep this tab open", { timeout: 60000 });
@@ -86,9 +84,13 @@ test("keeps an uploaded file recoverable through backup failure, reload, retry a
       });
       if (token) {
         const headers = { Authorization: `Bearer ${token}` };
+        for (const uri of media) {
+          const deleted = await currentPage.request.delete(`http://localhost:8008/_matrix/client/unstable/io.telecrypt/media/${encodeURIComponent(uri.split("/").at(-1)!)}`, { headers });
+          expect(deleted.ok()).toBe(true);
+        }
         for (const [index, attachment] of attachments.entries()) {
           const deleted = await currentPage.request.put(`http://localhost:8008/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/redact/${encodeURIComponent(attachment)}/cleanup-${index}`, {
-            headers, data: { "io.telecrypt.media_id": media[index]?.split("/").at(-1) },
+            headers, data: {},
           });
           expect(deleted.ok()).toBe(true);
         }
