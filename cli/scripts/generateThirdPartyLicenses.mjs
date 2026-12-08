@@ -8,6 +8,7 @@ const LICENSE_FILES = new Set([
   "COPYING",
   "license",
   "LICENSE.md",
+  "LICENSE.txt",
   "LICENSE-MIT",
 ]);
 
