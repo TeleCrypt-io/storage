@@ -77,7 +77,7 @@ for (const expired of [false, true]) {
     test.setTimeout(expired ? 420_000 : 90_000);
     const user = await registerE2eUser(expired ? "e2e_logout_expired" : "e2e_logout");
     const metadata = await authMetadata();
-    const issued = page.waitForResponse((response) => response.url() === metadata.token_endpoint)
+    const issued = page.waitForResponse((response) => response.url() === metadata.token_endpoint && response.request().method() === "POST")
       .then((response) => response.json() as Promise<{ expires_in: number }>);
     await loginViaUI(page, user, { deferKeySafe: true });
     const tokenResponse = await issued;
