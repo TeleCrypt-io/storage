@@ -5,31 +5,7 @@ import { StorageError } from "@telecrypt-io/storage/core";
 import { runWithAbortRace } from "./cancellation.js";
 import type { OpenedStorage } from "./storage.js";
 
-export type KeySafeState = "setup-required" | "confirmation-required" | "restore-required" | "ready";
-
-export interface KeySafeStatus {
-  state: KeySafeState;
-  recoveryKey?: string;
-}
-
-interface KeySafeApi {
-  getStatus(signal?: AbortSignal): Promise<KeySafeStatus>;
-  setup(signal?: AbortSignal): Promise<{ recoveryKey: string }>;
-  confirmSaved(signal?: AbortSignal): Promise<{ state: "ready" }>;
-  restore(recoveryKey: string, signal?: AbortSignal): Promise<{
-    imported: number;
-    total: number;
-    state: "ready";
-  }>;
-}
-
-export function keySafeApi(opened: OpenedStorage): KeySafeApi {
-  const api = (opened.storage as unknown as { keySafe?: KeySafeApi }).keySafe;
-  if (!api) {
-    throw new StorageError("the installed storage SDK does not provide Decryption Key Safe support");
-  }
-  return api;
-}
+import type { KeySafeStatus } from "@telecrypt-io/storage/core";
 
 export function isInteractiveTerminal(jsonMode: boolean): boolean {
   return !jsonMode && Boolean(process.stdin.isTTY && process.stderr.isTTY);
@@ -39,7 +15,7 @@ export async function getKeySafeStatus(
   opened: OpenedStorage,
 ): Promise<KeySafeStatus> {
   return opened.run(
-    (signal) => keySafeApi(opened).getStatus(signal),
+    (signal) => opened.storage.keySafe.getStatus(signal),
     "Decryption Key Safe status",
   );
 }

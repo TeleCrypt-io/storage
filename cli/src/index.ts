@@ -19,7 +19,7 @@ import {
   type OpenedStorage,
 } from "./storage.js";
 import { runAction, CommandResult, safeErrorMessage, safeOutputField } from "./output.js";
-import { StorageError } from "@telecrypt-io/storage/core";
+import { StorageError, type KeySafeStatus } from "@telecrypt-io/storage/core";
 import * as core from "@telecrypt-io/storage/core";
 import { loginAndInitialize } from "./loginTransaction.js";
 import { logoutProfile } from "./logout.js";
@@ -32,10 +32,8 @@ import {
   confirmRecoveryKeyWasSaved,
   getKeySafeStatus,
   isInteractiveTerminal,
-  keySafeApi,
   requireReadyKeySafe,
   writeRecoveryKeyFile,
-  type KeySafeStatus,
 } from "./keySafe.js";
 
 function validateSharedMatrixUserId(userId: string): void {
@@ -221,7 +219,7 @@ async function runLoginKeySafeOnboarding(
   interactive: boolean,
 ): Promise<KeySafeStatus> {
   return withProfileStorage(signal, async (opened) => {
-    const api = keySafeApi(opened);
+    const api = opened.storage.keySafe;
     let status = await getKeySafeStatus(opened);
     if (!interactive) return { state: status.state };
 
@@ -458,7 +456,7 @@ keySafe
   .action(async (opts, command: Command) => {
     await runAction(command, async (signal): Promise<CommandResult> => {
       return withProfileStorage(signal, async (opened) => {
-        const api = keySafeApi(opened);
+        const api = opened.storage.keySafe;
         let status = await getKeySafeStatus(opened);
         if (status.state === "restore-required") {
           throw new StorageError("an existing Decryption Key Safe must be restored with `telecrypt-io storage key-safe restore`");
@@ -547,7 +545,7 @@ keySafe
   .action(async (_opts, command: Command) => {
     await runAction(command, async (signal): Promise<CommandResult> => {
       return withProfileStorage(signal, async (opened) => {
-        const api = keySafeApi(opened);
+        const api = opened.storage.keySafe;
         const status = await getKeySafeStatus(opened);
         if (status.state === "setup-required") {
           throw new StorageError("set up the Decryption Key Safe before confirming its Recovery Key");
@@ -585,7 +583,7 @@ keySafe
   .action(async (opts, command: Command) => {
     await runAction(command, async (signal): Promise<CommandResult> => {
       return withProfileStorage(signal, async (opened) => {
-        const api = keySafeApi(opened);
+        const api = opened.storage.keySafe;
         const status = await getKeySafeStatus(opened);
         if (status.state === "ready") {
           throw new StorageError("the Decryption Key Safe is already ready on this client login");
