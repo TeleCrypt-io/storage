@@ -242,7 +242,7 @@ describe("CLI OIDC endpoint validation", () => {
       const pending = runDeviceCodeLogin(HOMESERVER, "telecrypt.io", { onVerification: vi.fn() });
       const failure = expect(pending).rejects.toThrow("OIDC approval timed out");
       await vi.advanceTimersByTimeAsync(5 * 60_000);
-      await vi.advanceTimersByTimeAsync(5_000);
+      await vi.advanceTimersByTimeAsync(31_000);
       await failure;
       expect(approvalSignal.aborted).toBe(true);
     } finally {

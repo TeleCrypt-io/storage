@@ -92,7 +92,11 @@ async function withDeadline<T>(
       const finalBoundary = externalSignal?.aborted
         ? new StorageError("OIDC operation cancelled")
         : boundaryError ?? timeoutError;
-      const settlement = await settlePromiseWithin(operationPromise);
+      // Token grants retain their SDK request deadline after cancellation.
+      // Join that bounded grant before reporting cancellation with its credentials.
+      const settlement = await settlePromiseWithin(
+        operationPromise, cancelledSuccess ? OIDC_REQUEST_TIMEOUT_MS + 1_000 : undefined,
+      );
       if (settlement.status === "fulfilled" && cancelledSuccess) {
         throw cancelledSuccess(settlement.value, finalBoundary);
       }
