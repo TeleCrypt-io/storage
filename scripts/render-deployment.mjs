@@ -45,6 +45,4 @@ replaceInFile("index.html", [
   ["__TELECRYPT_PUBLIC_ASSET_ORIGIN__", publicAssetOrigin],
   ["__TELECRYPT_DEPLOYMENT_CSP__", csp],
 ]);
-replaceInFile("_headers", [["__TELECRYPT_DEPLOYMENT_CSP__", `${csp}; frame-ancestors 'none'`]]);
 fs.writeFileSync(path.join(dist, "config.json"), `${JSON.stringify({ serverName }, null, 2)}\n`);
-fs.writeFileSync(path.join(dist, "CNAME"), `storage.${serverName}\n`);

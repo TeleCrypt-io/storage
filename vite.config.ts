@@ -17,13 +17,11 @@ const baseCspDirectives = [
 
 export function contentSecurityPolicy(
   connectSources: readonly string[],
-  includeFrameAncestors = false,
 ): string {
   const directives = [
     ...baseCspDirectives,
     `connect-src ${connectSources.join(" ")}`,
   ];
-  if (includeFrameAncestors) directives.push("frame-ancestors 'none'");
   return directives.join("; ");
 }
 
@@ -38,13 +36,6 @@ function securityPolicyPlugin(): Plugin {
         ? contentSecurityPolicy(connectSources).replaceAll("__TELECRYPT_PUBLIC_ASSET_ORIGIN__", publicAssets.origin)
         : deploymentCspPlaceholder;
       return html.replaceAll(deploymentCspPlaceholder, policy);
-    },
-    generateBundle() {
-      this.emitFile({
-        type: "asset",
-        fileName: "_headers",
-        source: `/*\n  Content-Security-Policy: ${deploymentCspPlaceholder}\n  X-Frame-Options: DENY\n`,
-      });
     },
   };
 }

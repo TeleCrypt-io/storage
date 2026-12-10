@@ -87,17 +87,10 @@ mkdir -p "$archive_tree/assets"
 cat >"$archive_tree/index.html" <<'EOF'
 <!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="__TELECRYPT_DEPLOYMENT_CSP__"></head><body><script src="/assets/app-ABCDEF0123456789.js"></script></body></html>
 EOF
-cat >"$archive_tree/_headers" <<'EOF'
-/*
-  Content-Security-Policy: __TELECRYPT_DEPLOYMENT_CSP__
-  X-Frame-Options: DENY
-EOF
-printf '{"serverName":"__SERVER_NAME__"}\n' >"$archive_tree/config.json"
-printf 'storage.telecrypt.io\n' >"$archive_tree/CNAME"
 printf 'console.log("hashed");\n' >"$archive_tree/assets/app-ABCDEF0123456789.js"
 printf '<svg></svg>\n' >"$archive_tree/favicon.svg"
-archive="$work/storage-web-9.8.7.pages.zip"
-(cd "$archive_tree" && zip -q -r "$archive" .)
+archive="$work/storage-web-9.8.7.tar.gz"
+tar -czf "$archive" -C "$archive_tree" .
 
 fake_bin="$work/bin"
 object_root="$work/objects"
@@ -105,16 +98,10 @@ mkdir -p "$fake_bin" "$object_root"
 cat >"$fake_bin/gh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ "${1:-}" == api ]]; then
-  printf 'api\n' >>"$FAKE_GH_LOG"
-  size="$(wc -c <"$FAKE_ARCHIVE")"
-  digest="sha256:$(sha256sum "$FAKE_ARCHIVE" | cut -d' ' -f1)"
-  jq -n --arg tag "$FAKE_RELEASE_TAG" --arg sha "$FAKE_RELEASE_SHA" \
-    --arg asset "storage-web-${FAKE_RELEASE_TAG#storage-web-v}.pages.zip" \
-    --arg digest "$digest" --argjson size "$size" \
-    '{id:23,tag_name:$tag,target_commitish:$sha,draft:false,prerelease:false,
-      immutable:true,assets:[{name:$asset,state:"uploaded",size:$size,digest:$digest}]}'
-  exit 0
+if [[ "${1:-}" == attestation && "${2:-}" == verify ]]; then
+  printf 'attestation\n' >>"$FAKE_GH_LOG"
+  test "${FAKE_ATTESTATION_FAIL:-0}" = 0
+  exit
 fi
 if [[ "${1:-}" == release && "${2:-}" == download ]]; then
   printf 'download\n' >>"$FAKE_GH_LOG"
@@ -245,6 +232,10 @@ publish_branch() {
     stage branch '' "$source_sha" stage "$branch_fixture"
 }
 
+publish_env=(FAKE_ATTESTATION_FAIL=1)
+assert_failure publish_release
+test ! -e "$FAKE_UPLOAD_LOG"
+
 publish_env=(FAKE_AWS_FAIL_KEY=index.html)
 assert_failure publish_release
 publish_env=()
@@ -258,8 +249,6 @@ publish_release
 test "$(tail -n 1 "$FAKE_UPLOAD_LOG")" = index.html
 first_upload="$(head -n 1 "$FAKE_UPLOAD_LOG")"
 [[ "$first_upload" == assets/* ]]
-if grep -Fxq CNAME "$FAKE_UPLOAD_LOG"; then fail 'CNAME was uploaded'; fi
-if grep -Fxq _headers "$FAKE_UPLOAD_LOG"; then fail '_headers was uploaded'; fi
 test "$(wc -l <"$FAKE_CURL_LOG")" -eq "$(wc -l <"$FAKE_UPLOAD_LOG")"
 jq -e --arg sha "$source_sha" \
   '.Metadata["source-commit"]==$sha and .Metadata["source-ref"]=="storage-web-v9.8.7" and .CacheControl=="no-cache" and .ContentType=="text/html"' \
@@ -272,12 +261,10 @@ jq -e '.CacheControl=="no-cache" and .ContentType=="application/json"' \
 bad_archive_tree="$work/bad-archive-tree"
 mkdir -p "$bad_archive_tree/assets"
 printf '<html>bad</html>\n' >"$bad_archive_tree/index.html"
-printf 'Content-Security-Policy: __TELECRYPT_DEPLOYMENT_CSP__\n' >"$bad_archive_tree/_headers"
 printf '{"serverName":"__SERVER_NAME__"}\n' >"$bad_archive_tree/config.json"
-printf 'storage.telecrypt.io\n' >"$bad_archive_tree/CNAME"
 printf 'bad\n' >"$bad_archive_tree/assets/app-ABCDEF0123456789.js"
-bad_archive="$work/bad.pages.zip"
-(cd "$bad_archive_tree" && zip -q -r "$bad_archive" .)
+bad_archive="$work/bad.tar.gz"
+tar -czf "$bad_archive" -C "$bad_archive_tree" .
 : >"$FAKE_UPLOAD_LOG"
 FAKE_ARCHIVE="$bad_archive"
 export FAKE_ARCHIVE

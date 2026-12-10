@@ -12,7 +12,6 @@ release_tag="$3"
 expected_sha="$4"
 source_ref="$5"
 source_checkout="$(cd -- "$6" && pwd -P)"
-publisher_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 
 case "$environment" in
   stage)
@@ -55,28 +54,28 @@ mkdir -- "$dist"
 if [[ "$source_kind" == branch ]]; then
   cp -a -- "$source_checkout/dist/." "$dist/"
 else
-  bash "$publisher_root/scripts/download-release.sh" \
-    "$release_tag" "$source_sha" "$release_dir" "$source_checkout"
-  archive="$release_dir/storage-web-${release_tag#storage-web-v}.pages.zip"
-  unzip -q "$archive" -d "$dist"
+  archive="$release_dir/storage-web-${release_tag#storage-web-v}.tar.gz"
+  mkdir -p "$release_dir"
+  gh release download "$release_tag" --repo TeleCrypt-io/storage \
+    --pattern "$(basename "$archive")" --dir "$release_dir"
+  gh attestation verify "$archive" --repo TeleCrypt-io/storage \
+    --signer-workflow TeleCrypt-io/storage/.github/workflows/release.yml \
+    --source-ref "refs/tags/$release_tag" --source-digest "$source_sha"
+  tar -xzf "$archive" -C "$dist"
 fi
 node "$source_checkout/scripts/render-deployment.mjs" "$dist" "$server_name"
 
 test "$(jq -er '.serverName' "$dist/config.json")" = "$server_name"
-for file in index.html _headers config.json; do
+for file in index.html config.json; do
   if grep -Eq '__SERVER_NAME__|__TELECRYPT_' "$dist/$file"; then
     printf 'deployment placeholder remains in %s\n' "$file" >&2
     exit 1
   fi
 done
 public_assets_origin="$(jq -er '.origin' "$source_checkout/public-assets.json")"
-for file in index.html _headers; do
-  grep -Fq "connect-src 'self' https:" "$dist/$file"
-  grep -Fq "$public_assets_origin" "$dist/$file"
-done
+grep -Fq "connect-src 'self' https:" "$dist/index.html"
+grep -Fq "$public_assets_origin" "$dist/index.html"
 grep -Fq 'Content-Security-Policy' "$dist/index.html"
-grep -Eq "Content-Security-Policy: .*frame-ancestors 'none'" "$dist/_headers"
-test "$(<"$dist/CNAME")" = "storage.$server_name"
 
 endpoint=https://1tuq0.upcloudobjects.com
 region=europe-2
@@ -95,7 +94,6 @@ hashed_assets=()
 other_files=()
 for file in "${files[@]}"; do
   case "$file" in
-    CNAME|_headers) continue ;;
     index.html) continue ;;
   esac
   if [[ "$file" =~ ^assets/.+-[A-Za-z0-9_-]{8,}\.[^/]+$ ]]; then

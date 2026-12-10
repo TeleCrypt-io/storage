@@ -229,6 +229,17 @@ export async function runDeviceCodeLogin(
     tryOpenBrowser(verificationUriComplete ?? verificationUri);
   }
 
+  const pendingSession = (tokens: { access_token: string; refresh_token?: string }): PendingSession => ({
+    homeserver: trustedHomeserver,
+    deviceId,
+    accessToken: tokens.access_token,
+    oidcIssuer,
+    oidcClientId: clientId,
+    oidcTokenEndpoint,
+    oidcRevocationEndpoint,
+    matrixServerName: trustedMatrixServerName,
+    ...(tokens.refresh_token ? { refreshToken: tokens.refresh_token } : {}),
+  });
   const result = await withDeadline(
     (requestSignal) => waitForDeviceCodeLogin(discoveredMetadata, clientId, session, requestSignal),
     "OIDC approval",
@@ -236,35 +247,14 @@ export async function runDeviceCodeLogin(
     signal,
     (lateResult, boundaryError) => {
       if (isDeviceAccessTokenError(lateResult)) return boundaryError;
-      const lateAccessToken = lateResult.access_token;
-      const pending: PendingSession = {
-        homeserver: trustedHomeserver,
-        deviceId,
-        accessToken: lateAccessToken,
-        oidcIssuer,
-        oidcClientId: clientId,
-        oidcTokenEndpoint,
-        oidcRevocationEndpoint,
-        matrixServerName: trustedMatrixServerName,
-      };
-      if (lateResult.refresh_token) pending.refreshToken = lateResult.refresh_token;
-      return new OidcLoginError(boundaryError.message, pending);
+      return new OidcLoginError(boundaryError.message, pendingSession(lateResult));
     },
   );
   if (isDeviceAccessTokenError(result)) {
     throw new StorageError(deviceAccessError(result.error));
   }
   const accessToken = result.access_token;
-  const pending: PendingSession = {
-    homeserver: trustedHomeserver,
-    deviceId,
-    accessToken,
-    oidcIssuer,
-    oidcClientId: clientId,
-    oidcTokenEndpoint,
-    oidcRevocationEndpoint,
-    matrixServerName: trustedMatrixServerName,
-  };
+  const pending = pendingSession(result);
   if (!result.refresh_token) {
     throw new OidcLoginError("device login returned no refresh token", pending);
   }

@@ -26,5 +26,5 @@ to GitHub Releases using the shared release scripts. It does not deploy the Web 
 The `Deploy Storage Web` workflow publishes Storage to UpCloud Object Storage.
 Pushes to `stage` build and publish that exact commit. Manual dispatches run from `main`; Stage
 defaults to the current `stage` head, while Production requires a `storage-web-vX.Y.Z` release tag.
-When a release tag is supplied, the workflow publishes its verified `.pages.zip` archive without
+When a release tag is supplied, the workflow publishes its verified `.tar.gz` archive without
 building it again.
