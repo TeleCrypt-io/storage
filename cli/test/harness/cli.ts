@@ -367,7 +367,7 @@ export async function cleanupFreshProfiles(): Promise<void> {
       try {
         result = await runCli(["storage", "logout", "--json"], {
           TELECRYPT_IO_STORAGE_HOME: dir,
-        }, { timeoutMs: 20_000 });
+        });
       } catch (error) {
         throw new Error(
           `${dir}: remote logout failed: ${safeErrorMessage(error)}`,
