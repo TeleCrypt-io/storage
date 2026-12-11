@@ -1,4 +1,5 @@
-import { test, expect, type BrowserContext, type Page } from "@playwright/test";
+import { test, expect } from "./fixtures";
+import type { BrowserContext, Page } from "@playwright/test";
 import { writeFile } from "node:fs/promises";
 import { registerE2eUser } from "./testUsers";
 import { loginViaUI, createVault, openVaultByName, uploadFile, restoreRecoveryKey, downloadFileBytes } from "./uiHelpers";

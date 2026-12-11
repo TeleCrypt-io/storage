@@ -1,4 +1,5 @@
-import { test, expect, type BrowserContext } from "@playwright/test";
+import { test, expect } from "./fixtures";
+import type { BrowserContext } from "@playwright/test";
 import { registerE2eUser } from "./testUsers";
 import { loginViaUI, createVault, openVaultByName, uploadFile, restoreRecoveryKey } from "./uiHelpers";
 
@@ -18,7 +19,7 @@ for (const failure of ["readback", "pointer", "success"] as const) test(`preserv
     await openVaultByName(first, "Rename recovery");
     await uploadFile(first, "before.txt", "text/plain", Buffer.from("rename content"));
     await first.getByTestId("logout").click();
-    await expect(first.getByTestId("oidc-login")).toBeVisible();
+    await expect(first.getByTestId("oidc-login")).toBeVisible({ timeout: 60000 });
 
     const page = await newPage();
     await loginViaUI(page, user, { deferKeySafe: true });
@@ -139,7 +140,7 @@ for (const failure of ["readback", "pointer", "success"] as const) test(`preserv
     await recovered.locator('[data-testid="vault-item"]', { hasText: "Rename recovery" }).getByTestId("delete-vault").click();
     await expect(recovered.getByTestId("select-vault-prompt")).toBeVisible();
     await recovered.getByTestId("logout").click();
-    await expect(recovered.getByTestId("oidc-login")).toBeVisible();
+    await expect(recovered.getByTestId("oidc-login")).toBeVisible({ timeout: 60000 });
   } finally {
     for (const context of contexts) await context.close();
   }

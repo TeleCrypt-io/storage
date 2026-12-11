@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures";
 
 // Exercise the real entry point, browser locks and IndexedDB without a backend.
 // This minimal App opens a real database as soon as the entry point imports it.
