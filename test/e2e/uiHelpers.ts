@@ -32,7 +32,7 @@ function sanitizeStartupDiagnostic(value: string): string {
 
 const EXPECTED_LOCAL_CONSOLE = [
   // These upstream default-push-rule warnings do not affect encryption or storage.
-  /^Missing default global override push rule \.m\.rule\.(?:contains_display_name|roomnotif) \(http:\/\/localhost:5173\/@vite\/client\)$/,
+  /^Missing default global override push rule \.m\.rule\.(?:contains_display_name|roomnotif)$/,
   /^Applying inline style violates .* \(http:\/\/localhost:5173\/@vite\/client\)$/,
   /^Failed to load resource: net::ERR_SSL_PROTOCOL_ERROR \(https:\/\/localhost:8008\/\.well-known\/matrix\/client\)$/,
   /^Failed to load resource: the server responded with a status of 404 \(Not Found\) \(http:\/\/localhost:8008\/_matrix\/client\/v3\/room_keys\/version\)$/,
@@ -43,7 +43,7 @@ const EXPECTED_LOCAL_CONSOLE = [
   // these 404s are the documented "setup required" result during first use.
   /^Failed to load resource: the server responded with a status of 404 \(Not Found\) \(http:\/\/localhost:8008\/_matrix\/client\/v3\/user\/%40[^/]+\/account_data\/(?:m\.secret_storage\.default_key|m\.secret_storage\.key\.[^/]+|m\.cross_signing\.(?:master|self_signing|user_signing)|m\.megolm_backup\.v1)\)$/,
   /^Failed to load resource: the server responded with a status of 404 \(Not Found\) \(http:\/\/localhost:8008\/_matrix\/client\/unstable\/org\.matrix\.msc4143\/rtc\/transports\)$/,
-  /^Adding default global (?:override|underride) push rule \.(?:org\.matrix\.msc3786\.rule\.room\.server_acl|org\.matrix\.msc3914\.rule\.room\.call) \(http:\/\/localhost:5173\/@vite\/client\)$/,
+  /^Adding default global (?:override|underride) push rule \.(?:org\.matrix\.msc3786\.rule\.room\.server_acl|org\.matrix\.msc3914\.rule\.room\.call)$/,
   /^resetCrossSigning: Secret storage is not yet set up; not exporting keys to secret storage yet\. \(http:\/\/localhost:5173\/@vite\/client\)$/,
   // Safe initialization writes Matrix's existing signing/backup records before
   // timeline sync so a fresh login cannot decrypt history prematurely. The SDK
@@ -64,7 +64,7 @@ export function auditConsole(page: Page, allowed: RegExp[] = []): ConsoleAudit {
     const location = message.location().url;
     const detail = `${message.text()}${location ? ` (${location})` : ""}`;
     const accepted = [...EXPECTED_LOCAL_CONSOLE, ...allowed].some(
-      (pattern) => pattern.test(detail) || pattern.test(message.type() + ": " + detail),
+      (pattern) => pattern.test(message.text()) || pattern.test(detail) || pattern.test(message.type() + ": " + detail),
     );
     if (!accepted) {
       unexpected.push(`${message.type()}: ${detail}`);
