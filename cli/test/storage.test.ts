@@ -73,15 +73,13 @@ describe("OIDC session refresh persistence", () => {
     expect(() => withRefreshedTokens(SESSION, { accessToken: "access-next", refreshToken: "bad refresh" })).toThrow(/invalid token/);
   });
 
-  it("accepts a cross-origin token endpoint advertised by OIDC metadata", async () => {
+  it("rejects a token endpoint outside the bound issuer origin", async () => {
     const dir = fixtureDirectory("telecrypt-oidc-endpoint-test");
-    const opened = await initStorageForNewSession({
+    await expect(initStorageForNewSession({
       ...SESSION,
       homeserver: "https://backend.telecrypt.io",
       oidcTokenEndpoint: "https://accounts.example.test/token",
-    }, dir);
-    expect(opened.session.oidcTokenEndpoint).toBe("https://accounts.example.test/token");
-    await opened.close();
+    }, dir)).rejects.toThrow("does not match issuer origin");
   });
 
   it("releases its owned profile fence when new-session endpoint validation fails", async () => {

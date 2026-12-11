@@ -32,8 +32,9 @@ export function loadPendingUploads(account: Account): PendingUpload[] {
 
 export function savePendingUpload(account: Account, target: PendingUpload): void {
   const pending = loadPendingUploads(account);
-  if (pending.some((item) => samePendingUpload(item, target))) return;
-  pending.push(target);
+  const existing = pending.findIndex((item) => item.treeId === target.treeId && item.mediaId === target.mediaId);
+  if (existing < 0) pending.push(target);
+  else pending[existing] = target;
   window.localStorage.setItem(storageKey(account), JSON.stringify(pending));
 }
 

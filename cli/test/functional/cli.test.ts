@@ -225,7 +225,7 @@ describe("CLI", () => {
     try {
       const address = server.address();
       if (!address || typeof address === "string") throw new Error("test server did not expose a port");
-      const session: Session = { ...originalSession, oidcRevocationEndpoint: `http://127.0.0.1:${address.port}/oauth2/revoke` };
+      const session: Session = { ...originalSession, oidcIssuer: `http://127.0.0.1:${address.port}/`, oidcTokenEndpoint: `http://127.0.0.1:${address.port}/oauth2/token`, oidcRevocationEndpoint: `http://127.0.0.1:${address.port}/oauth2/revoke` };
       writeSession(session, dir);
 
       const result = await cliJson(["storage", "logout"], {
@@ -233,14 +233,13 @@ describe("CLI", () => {
       });
 
       expect(result.code).not.toBe(0);
-      expect(result.json).toMatchObject({
-        error: expect.stringContaining("StorageError: OIDC revocation failed (HTTP 503); stack:"),
-      });
+      expect(String(result.json.error).split("; stack:")[0]).toBe("StorageError: OIDC revocation failed (HTTP 503)");
       expect(result.stderr).not.toContain(session.accessToken);
       expect(fs.existsSync(sessionPath(dir))).toBe(true);
       writeSession(originalSession, dir);
       expect((await cliJson(["storage", "logout"], { TELECRYPT_IO_STORAGE_HOME: dir })).code).toBe(0);
     } finally {
+      if (fs.existsSync(sessionPath(dir))) writeSession(originalSession, dir);
       await new Promise<void>((resolve, reject) => {
         server.close((error) => (error ? reject(error) : resolve()));
       });

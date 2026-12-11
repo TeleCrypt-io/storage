@@ -558,6 +558,7 @@ describe("VaultContents mutation identity", () => {
   it("rejects oversized dropped files before reading or calling the SDK", async () => {
     renderContents("!vault-a:localhost", vi.fn());
     const oversized = oversizedFile("too-large.bin");
+    await waitFor(() => expect(screen.getByTestId("upload-button")).not.toBeDisabled());
 
     fireEvent.drop(screen.getByTestId("vault-detail"), {
       dataTransfer: { files: [oversized.file] },
@@ -683,7 +684,7 @@ describe("VaultContents mutation identity", () => {
       expect(blobInputs).toEqual([
         {
           parts: [expect.any(Uint8Array)],
-          options: { type: "text/plain" },
+          options: { type: "application/octet-stream" },
         },
       ]);
       expect(revokeObjectURL).not.toHaveBeenCalled();

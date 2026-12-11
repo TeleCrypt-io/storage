@@ -131,4 +131,17 @@ export const test = base.extend<E2eTestFixtures>({
   },
 });
 
+// Assertion snapshots can include the Recovery Key even with tracing disabled.
+// Retain the test name and source frames, without page contents or runtime values.
+test.afterEach(async (_fixtures, testInfo) => {
+  if (process.env.HARNESS_SECRET_FREE_EVIDENCE !== "1") return;
+  for (const error of testInfo.errors) {
+    const frames = error.stack?.split("\n").filter((line) => /^\s+at /u.test(line)).join("\n");
+    error.message = `Browser acceptance failed: ${testInfo.title}`;
+    error.stack = frames;
+    delete error.value;
+    delete (error as typeof error & { errorContext?: string }).errorContext;
+  }
+});
+
 export { expect };

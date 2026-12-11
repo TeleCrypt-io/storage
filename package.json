@@ -1,7 +1,7 @@
 {
   "name": "@telecrypt-io/storage-web",
   "private": true,
-  "version": "0.4.44",
+  "version": "0.4.45",
   "license": "BUSL-1.1",
   "packageManager": "npm@11.19.0",
   "engines": {
@@ -19,7 +19,7 @@
     "e2e": "playwright test"
   },
   "dependencies": {
-    "@telecrypt-io/storage": "0.11.7",
+    "@telecrypt-io/storage": "0.11.8",
     "buffer": "6.0.3",
     "react": "19.2.8",
     "react-dom": "19.2.8"
@@ -32,6 +32,7 @@
     "@types/react": "19.2.18",
     "@types/react-dom": "19.2.4",
     "@vitejs/plugin-react": "6.1.0",
+    "fake-indexeddb": "6.2.5",
     "jsdom": "29.1.1",
     "oxlint": "1.79.0",
     "typescript": "6.0.3",

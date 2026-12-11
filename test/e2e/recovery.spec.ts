@@ -25,7 +25,23 @@ test("recovery: set up on device A, restore and read a file on a fresh device B"
   await openVaultByName(pageA, "RecoveryTest");
   await uploadFile(pageA, "important.txt", "text/plain", original);
 
-  // The product must settle backup before logout, without a test-only wait.
+  // The product must settle backup and erase this device's local key stores.
+  const previous = await pageA.evaluate(() => JSON.parse(sessionStorage.getItem("telecrypt-io-ui:session")!) as { userId: string; deviceId: string; oidcIssuer: string });
+  await pageA.getByTestId("logout").click();
+  await expect(pageA.getByTestId("oidc-login")).toBeEnabled();
+  await expect(pageA.getByTestId("auth-error")).not.toBeVisible();
+  const erased = await pageA.evaluate(async (session) => ({
+    device: sessionStorage.getItem("telecrypt-io-ui:device:" + session.oidcIssuer),
+    databases: (await indexedDB.databases()).filter((db) => db.name?.startsWith(`telecrypt-io-storage::${session.userId}::${session.deviceId}::`)).length,
+  }), previous);
+  expect(erased).toEqual({ device: null, databases: 0 });
+  await loginViaUI(pageA, user, { deferKeySafe: true });
+  const nextDevice = await pageA.evaluate(() => (JSON.parse(sessionStorage.getItem("telecrypt-io-ui:session")!) as { deviceId: string }).deviceId);
+  expect(nextDevice === previous.deviceId).toBe(false);
+  await expect(pageA.getByTestId("key-safe-restore-required")).toBeVisible({ timeout: 60_000 });
+  await restoreRecoveryKey(pageA, recoveryKey!);
+  await openVaultByName(pageA, "RecoveryTest");
+  expect((await downloadFileBytes(pageA, "important.txt")).equals(original)).toBe(true);
   await pageA.getByTestId("logout").click();
   await expect(pageA.getByTestId("oidc-login")).toBeVisible();
 
@@ -79,7 +95,8 @@ test("first-use safe resumes the same key after reload and requires saved confir
   expect(stream).toBeTruthy();
   const chunks: Buffer[] = [];
   for await (const chunk of stream!) chunks.push(chunk as Buffer);
-  expect(Buffer.concat(chunks).toString("utf8").trim()).toBe(key!.trim());
+  expect(Buffer.concat(chunks).toString("utf8").trim() === key!.trim()).toBe(true);
+  await download.delete();
   await expect(page.getByTestId("nav-vaults")).toBeDisabled();
   await page.reload();
   await expect(page.getByTestId("current-user")).toHaveText(user.userId, { timeout: 90_000 });

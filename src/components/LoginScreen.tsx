@@ -3,10 +3,10 @@ import { getRuntimeSettings } from "../lib/buildConfig";
 import { BrandMark } from "./BrandMark";
 
 export function LoginScreen() {
-  const { loginWithOidc, error, status } = useStorage();
+  const { loginWithOidc, error, status, logoutPending } = useStorage();
   // The product always uses MAS/OIDC; password authentication is never
   // exposed by this client.
-  const busy = status === "connecting";
+  const busy = status === "connecting" || logoutPending;
 
   async function handleOidc() {
     await loginWithOidc();
@@ -27,7 +27,7 @@ export function LoginScreen() {
           </p>
         )}
         <button className="btn btn-primary" type="button" disabled={busy} onClick={handleOidc} data-testid="oidc-login">
-          {busy ? "Working…" : oidcLabel}
+          {logoutPending ? "Logging out…" : busy ? "Working…" : oidcLabel}
         </button>
       </div>
     </div>

@@ -4,12 +4,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { Session } from "../src/profile.js";
 import { requestServerLogout, logoutProfile } from "../src/logout.js";
-import { cryptoSnapshotPath, logoutMarkerPath, pendingSessionPath, sessionPath, writePendingSessionUnlocked, writeSession } from "../src/profile.js";
+import { uploadReceiptsPath, cryptoSnapshotPath, logoutMarkerPath, pendingSessionPath, sessionPath, writePendingSessionUnlocked, writeSession } from "../src/profile.js";
 
-const backup = vi.hoisted(() => ({ wait: vi.fn(), close: vi.fn() }));
+const backup = vi.hoisted(() => ({ wait: vi.fn(), close: vi.fn(), state: "ready" }));
 vi.mock("../src/storage.js", () => ({
   openStorage: async () => ({
-    storage: { keySafe: { getStatus: async () => ({ state: "ready" }) } },
+    storage: { keySafe: { getStatus: async () => ({ state: backup.state }) } },
     run: (operation: (signal: AbortSignal) => Promise<unknown>) => operation(new AbortController().signal),
     close: backup.close,
   }),
@@ -46,6 +46,7 @@ function exactResponse(url: string, body: BodyInit | null, init: ResponseInit): 
 }
 
 afterEach(({ task }) => {
+  backup.state = "ready";
   backup.wait.mockReset();
   backup.close.mockReset();
   vi.unstubAllGlobals();
@@ -90,6 +91,7 @@ describe("server logout", () => {
 
     await requestServerLogout({
       ...session,
+      oidcIssuer: "https://accounts.example.test/",
       oidcRevocationEndpoint: endpoint,
     });
     expect(fetchMock).toHaveBeenCalledWith(endpoint, expect.objectContaining({ redirect: "manual" }));
@@ -101,6 +103,11 @@ describe("server logout", () => {
 
     await requestServerLogout({ ...session, oidcRevocationEndpoint: REVOCATION_URL });
 
+    expect(fetchMock.mock.calls.map(([, options]) => Object.fromEntries(options.body as URLSearchParams)))
+      .toEqual([
+        { token: session.accessToken, token_type_hint: "access_token", client_id: session.oidcClientId },
+        { token: session.refreshToken, token_type_hint: "refresh_token", client_id: session.oidcClientId },
+      ]);
     expect(fetchMock).toHaveBeenCalledWith(
       REVOCATION_URL,
       expect.objectContaining({
@@ -115,6 +122,14 @@ describe("server logout", () => {
         signal: expect.any(AbortSignal),
       }),
     );
+  });
+
+  it("rejects revocation outside the issuer origin before sending credentials", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(requestServerLogout({ ...session, oidcRevocationEndpoint: "https://untrusted.test/revoke" }))
+      .rejects.toThrow("does not match issuer origin");
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("rejects incomplete OAuth revocation state before making a request", async () => {
@@ -557,6 +572,18 @@ describe("server logout", () => {
 
     await expect(logoutProfile(dir)).resolves.toEqual({ hadSession: false, serverLogout: "not-needed" });
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["restore-required", "confirmation-required"])("can log out while the Safe is %s and removes saved media receipts", async (state) => {
+    const dir = fixtureDirectory("telecrypt-logout-safe");
+    writeSession(session, dir);
+    fs.writeFileSync(uploadReceiptsPath(dir), JSON.stringify([{ treeId: "!vault:telecrypt.io", mediaId: "mxc://telecrypt.io/media" }]));
+    backup.state = state;
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(exactResponse(LOGOUT_URL, null, { status: 200 })));
+    await expect(logoutProfile(dir)).resolves.toEqual({ hadSession: true, serverLogout: "revoked" });
+    expect(backup.wait).not.toHaveBeenCalled();
+    expect(fs.existsSync(uploadReceiptsPath(dir))).toBe(false);
+    expect(fs.existsSync(sessionPath(dir))).toBe(false);
   });
 
   it("revokes and clears a token-bearing pending login state", async () => {

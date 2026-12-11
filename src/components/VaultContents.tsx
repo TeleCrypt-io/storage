@@ -17,6 +17,7 @@ import {
   isFileWithinLimit,
   readFileBytes,
 } from "../lib/fileLimits";
+import { savePendingUpload, clearPendingUpload, type PendingUpload } from "../lib/pendingUploads";
 import type { Selection } from "./DetailsPanel";
 
 const POLL_MS = 2500;
@@ -328,9 +329,16 @@ export function VaultContents({
     bytes: Uint8Array,
     mimetype: string,
   ) {
+    let saved: PendingUpload | null = null;
+    const account = session;
     return withAccountSignal(operation.signal, () =>
       core.uploadFile(operation.storage, targetTreeId, name, bytes, mimetype, {
         signal: operation.signal ?? undefined,
+        onUploadReceipt: (receipt) => {
+          if (!account) throw new Error("Upload session is unavailable");
+          if (receipt) { savePendingUpload(account, receipt); saved = receipt; }
+          else if (saved) { clearPendingUpload(account, saved); saved = null; }
+        },
       }).catch((error: unknown) => {
         // Observe the SDK's final result even if the UI's account-abort race has
         // already returned. Persist recovery IDs under the originating account.
@@ -441,6 +449,7 @@ export function VaultContents({
   async function handleDrop(e: DragEvent) {
     e.preventDefault();
     setDragOver(false);
+    if (!treeActions?.uploadFile) return;
     const list = e.dataTransfer.files;
     if (!list.length) return;
     const selectedFiles = Array.from(list);
@@ -484,7 +493,7 @@ export function VaultContents({
       );
       if (!isCurrentMutation(operation)) return;
       const bytes = Uint8Array.from(result.bytes);
-      const blob = new Blob([bytes], { type: result.mimetype });
+      const blob = new Blob([bytes], { type: "application/octet-stream" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;

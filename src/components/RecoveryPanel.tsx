@@ -155,7 +155,7 @@ export function RecoveryPanel({
     } catch (err) {
       setError(formatOperationError(err));
     } finally {
-      if (url) URL.revokeObjectURL(url);
+      if (url) { const downloadUrl = url; window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 0); }
     }
   }
 

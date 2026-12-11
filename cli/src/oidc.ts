@@ -224,6 +224,14 @@ export async function runDeviceCodeLogin(
   if (signal?.aborted) throw new StorageError("OIDC operation cancelled");
   const verificationUri = session.verification_uri;
   const verificationUriComplete = session.verification_uri_complete;
+  for (const uri of [verificationUri, verificationUriComplete]) {
+    if (uri === undefined) continue;
+    const parsed = new URL(uri);
+    const issuer = new URL(oidcIssuer);
+    if (parsed.origin !== issuer.origin || parsed.username || parsed.password || parsed.hash) {
+      throw new StorageError("OIDC verification URI does not match issuer origin");
+    }
+  }
   await hooks.onVerification({
     verificationUri,
     verificationUriComplete,

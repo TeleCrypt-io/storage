@@ -151,6 +151,7 @@ export async function requestServerLogout(
   if (revocationEndpoint !== undefined && !isOpaqueValue(session.oidcClientId)) {
     throw new StorageError("persisted OIDC revocation state is incomplete");
   }
+  if (revocationEndpoint && new URL(revocationEndpoint).origin !== new URL(session.oidcIssuer).origin) throw new StorageError("OIDC revocation endpoint does not match issuer origin");
   const base = new URL(trustedHomeserver);
   if (!base.pathname.endsWith("/")) base.pathname += "/";
   const endpoint = validateOidcEndpoint(
@@ -201,13 +202,13 @@ export async function requestServerLogout(
     const bodyText = await consumeLogoutResponse(response, controller.signal, "server logout");
     return { status: response.status, bodyText };
   };
-  const requestOidcRevocation = async (): Promise<void> => {
+  const requestOidcRevocation = async (token: string, hint: string): Promise<void> => {
     const response = await fetch(revocationEndpoint!, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
-        token: session.accessToken,
-        token_type_hint: "access_token",
+        token,
+        token_type_hint: hint,
         client_id: session.oidcClientId!,
       }),
       redirect: "manual",
@@ -226,7 +227,8 @@ export async function requestServerLogout(
   };
   const operation = (async () => {
     if (revocationEndpoint !== undefined) {
-      await requestOidcRevocation();
+      await requestOidcRevocation(session.accessToken, "access_token");
+      if (session.refreshToken) await requestOidcRevocation(session.refreshToken, "refresh_token");
       return;
     }
     let credentials: LogoutCredentials = session;
@@ -248,6 +250,7 @@ export async function requestServerLogout(
       credentials.oidcTokenEndpoint,
       "OIDC token endpoint",
     );
+    if (new URL(tokenEndpoint).origin !== new URL(credentials.oidcIssuer).origin) throw new StorageError("OIDC token endpoint does not match issuer origin");
     const refreshResponse = await fetch(tokenEndpoint, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -371,10 +374,7 @@ export async function logoutProfile(
         try {
           await opened.run(async (operationSignal) => {
             const status = await opened.storage.keySafe.getStatus(operationSignal);
-            if (status.state === "setup-required") return;
-            if (status.state !== "ready") {
-              throw new StorageError("complete or unlock the Decryption Key Safe before logout");
-            }
+            if (status.state !== "ready") return;
             await waitForBackupSettled(opened.storage, undefined, operationSignal);
           },
             "key backup settlement",

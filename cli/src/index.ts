@@ -22,6 +22,7 @@ import { runAction, CommandResult, safeErrorMessage, safeOutputField } from "./o
 import { StorageError, type KeySafeStatus } from "@telecrypt-io/storage/core";
 import * as core from "@telecrypt-io/storage/core";
 import { loginAndInitialize } from "./loginTransaction.js";
+import { pendingUploads, uploadReceiptWriter, clearUploadReceipt } from "./uploadReceipts.js";
 import { logoutProfile } from "./logout.js";
 import { cancellationExitCode, installCancellationHandlers } from "./cancellation.js";
 import { scheduleBoundedNormalExit } from "./processExit.js";
@@ -838,7 +839,7 @@ file
             name,
             data,
             guessMimetype(filePath),
-            { signal: operationSignal },
+            { signal: operationSignal, onUploadReceipt: uploadReceiptWriter(treeId) },
           ),
           "file upload",
           treeId,
@@ -851,6 +852,10 @@ file
     });
   });
 
+file.command("pending-uploads").description("List saved media receipts after an interrupted upload").action(async (_opts, command: Command) => {
+ await runAction(command, async (): Promise<CommandResult> => { const uploads = pendingUploads(); return { json: { uploads }, text: JSON.stringify(uploads) }; });
+});
+
 file
   .command("cleanup-upload <treeId> <mediaId> [fileId]")
   .description("Clean up the acknowledged media and event from a partially completed upload")
@@ -861,6 +866,7 @@ file
           (operationSignal) => core.cleanupFileUpload(opened.storage, treeId, mediaId, fileId, { signal: operationSignal }),
           "partial upload cleanup",
         );
+        clearUploadReceipt(treeId, mediaId);
         return {
           json: { cleanedUp: true, treeId, mediaId, ...(fileId ? { fileId } : {}) },
           text: `Cleaned up partial upload ${safeOutputField(mediaId)}`,

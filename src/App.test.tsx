@@ -510,6 +510,7 @@ describe("login", () => {
     const { user } = await loginAndReachVaults();
     const persistRefresh = vi.mocked(core.buildTokenRefreshFunction).mock.calls[0][2];
     await user.click(screen.getByTestId("logout"));
+    await waitFor(() => expect(screen.getByTestId("oidc-login")).toBeEnabled());
     vi.mocked(revocation.revokeOidcSession).mockRejectedValueOnce(new Error("revocation offline"));
     await expect(persistRefresh({ accessToken: "late-access", refreshToken: "late-refresh" })).rejects.toThrow("Session is no longer active");
     expect(sessionStorage.getItem(session.SESSION_STORAGE_KEY)).toBeNull();

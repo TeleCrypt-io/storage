@@ -152,6 +152,10 @@ export function pendingSessionPath(dir: string = profileDir()): string {
   return path.join(dir, "login-pending.json");
 }
 
+export function uploadReceiptsPath(dir: string = profileDir()): string {
+  return path.join(dir, "pending-uploads.json");
+}
+
 export function cryptoSnapshotPath(dir: string = profileDir()): string {
   return path.join(dir, "crypto.snapshot");
 }
@@ -549,6 +553,7 @@ export function clearProfileUnlocked(
     path.basename(sessionPath(dir)),
     path.basename(pendingSessionPath(dir)),
     path.basename(cryptoSnapshotPath(dir)),
+    path.basename(uploadReceiptsPath(dir)),
   ];
   for (const file of [...files, marker]) {
     try {

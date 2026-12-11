@@ -659,6 +659,23 @@ export function StorageProvider({ children }: { children: ReactNode }) {
             !latest ||
             (latest.accessToken === current.accessToken && latest.refreshToken === current.refreshToken)
           ) {
+            const prefix = `telecrypt-io-storage::${target.userId}::${target.deviceId}`;
+            for (const suffix of ["::matrix-sdk-crypto", "::matrix-sdk-crypto-meta", "::key-safe"]) {
+              await new Promise<void>((resolve, reject) => {
+                const request = indexedDB.deleteDatabase(prefix + suffix);
+                request.onsuccess = () => resolve();
+                request.onerror = () => reject(new Error("Could not erase local encryption keys"));
+                // IndexedDB completes deletion after the crypto engine's closing connections drain.
+                request.onblocked = () => setError("Finishing local key cleanup. Close other sessions using this device if cleanup remains blocked.");
+              });
+            }
+            if (generation !== connectGenRef.current) return;
+            const afterCleanup = loadSession();
+            if (afterCleanup && !sameSessionIdentity(afterCleanup, target)) {
+              resetConnection(false);
+              return;
+            }
+            window.sessionStorage.removeItem("telecrypt-io-ui:device:" + target.oidcIssuer);
             resetConnection(true);
             setLogoutPending(false);
             return;
