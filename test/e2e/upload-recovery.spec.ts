@@ -56,29 +56,36 @@ test("partial upload survives reload and can be cleaned up after an outage", asy
   await expect(page.getByTestId("oidc-login")).toBeEnabled({ timeout: 60000 });
 });
 
-test("cleans up acknowledged media when the attachment was rejected", async ({ page }) => {
+test("persists the upload receipt before attachment and automatically cleans up a rejected attachment", async ({ page }) => {
   const user = await registerE2eUser("e2e_orphan_cleanup");
   await loginViaUI(page, user);
   const vaultId = await createVault(page, "Orphan recovery");
-  await page.route("**/send/m.room.encrypted/**", (route) => route.fulfill({
-    status: 403, contentType: "application/json", body: JSON.stringify({ errcode: "M_FORBIDDEN", error: "attachment rejected" }),
-  }));
-  await page.getByTestId("file-input").setInputFiles({ name: "orphan.txt", mimeType: "text/plain", buffer: Buffer.from("orphan upload") });
-  await expect(page.getByTestId("cleanup-upload")).toBeEnabled();
-  const { session, receipt } = await page.evaluate(() => {
-    const session = JSON.parse(sessionStorage.getItem("telecrypt-io-ui:session")!) as Session;
-    const key = `telecrypt-io-ui:pending-uploads:${JSON.stringify([session.homeserver, session.userId])}`;
-    return { session, receipt: (JSON.parse(localStorage.getItem(key)!) as PendingUpload[])[0] };
+  let mediaId: string | undefined;
+  let receiptBeforeAttach: PendingUpload | undefined;
+  await page.route("**/_matrix/media/v3/upload**", async route => {
+    const response = await route.fetch();
+    if (response.ok()) mediaId = (await response.json() as { content_uri: string }).content_uri;
+    await route.fulfill({ response });
   });
-  expect(receipt.treeId).toBe(vaultId);
-  expect(receipt.fileId).toBeUndefined();
-  const media = new URL(receipt.mediaId);
-  const mediaUrl = `${HOMESERVER}/_matrix/client/v1/media/download/${media.host}${media.pathname}`;
-  const headers = { Authorization: `Bearer ${session.accessToken}` };
-  expect((await fetch(mediaUrl, { headers })).status).toBe(200);
-  await page.getByTestId("cleanup-upload").click();
+  await page.route("**/send/m.room.encrypted/**", async route => {
+    receiptBeforeAttach = await page.evaluate(() => {
+      const session = JSON.parse(sessionStorage.getItem("telecrypt-io-ui:session")!) as Session;
+      const key = `telecrypt-io-ui:pending-uploads:${JSON.stringify([session.homeserver, session.userId])}`;
+      return (JSON.parse(localStorage.getItem(key)!) as PendingUpload[])[0];
+    });
+    await route.fulfill({ status: 403, contentType: "application/json", body: JSON.stringify({ errcode: "M_FORBIDDEN", error: "attachment rejected" }) });
+  });
+  await page.getByTestId("file-input").setInputFiles({ name: "orphan.txt", mimeType: "text/plain", buffer: Buffer.from("orphan upload") });
+  await expect(page.getByTestId("vault-detail-error")).toContainText("uploaded media and attachment were removed");
+  expect(receiptBeforeAttach?.treeId).toBe(vaultId);
+  expect(receiptBeforeAttach?.fileId).toBeUndefined();
+  expect(receiptBeforeAttach?.mediaId === mediaId).toBe(true);
+  expect(mediaId).toBeTruthy();
   await expect(page.getByTestId("pending-upload-cleanup")).not.toBeVisible();
-  expect((await fetch(mediaUrl, { headers })).status).toBe(404);
+  const session = await page.evaluate(() => JSON.parse(sessionStorage.getItem("telecrypt-io-ui:session")!) as Session);
+  const media = new URL(mediaId!);
+  const mediaUrl = `${HOMESERVER}/_matrix/client/v1/media/download/${media.host}${media.pathname}`;
+  expect((await fetch(mediaUrl, { headers: { Authorization: `Bearer ${session.accessToken}` } })).status).toBe(404);
   await page.unroute("**/send/m.room.encrypted/**");
   await page.reload();
   await expect(page.getByTestId("nav-vaults")).toBeEnabled({ timeout: 60_000 });

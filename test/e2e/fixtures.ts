@@ -22,6 +22,7 @@ interface BrowserContexts {
 interface E2eTestFixtures {
   context: BrowserContext;
   contexts: BrowserContexts;
+  secretFreeEvidence: void;
 }
 
 function formatTestFailure(testInfo: TestInfo): string {
@@ -40,6 +41,19 @@ function combinedFailure(message: string, errors: unknown[]): Error {
 }
 
 export const test = base.extend<E2eTestFixtures>({
+  // Run for every test file; an import-time hook belongs to the first importing suite.
+  secretFreeEvidence: [async ({}, provide, testInfo) => {
+    await provide();
+    if (process.env.HARNESS_SECRET_FREE_EVIDENCE !== "1") return;
+    for (const error of testInfo.errors) {
+      for (const field of ["message", "stack"] as const) {
+        error[field] = error[field]?.replace(/fill\("(?:[^"\\]|\\.)*"\)/gu, 'fill("[credential removed]")');
+      }
+      delete error.value;
+      delete (error as typeof error & { errorContext?: string }).errorContext;
+    }
+  }, { auto: true }],
+
   contexts: async ({ browser, baseURL, contextOptions }, provide, testInfo) => {
     const contexts: TrackedContext[] = [];
 
@@ -131,17 +145,5 @@ export const test = base.extend<E2eTestFixtures>({
   },
 });
 
-// Assertion snapshots can include the Recovery Key even with tracing disabled.
-// Keep failure diagnostics while excluding page contents and filled credentials.
-test.afterEach(async ({}, testInfo) => {
-  if (process.env.HARNESS_SECRET_FREE_EVIDENCE !== "1") return;
-  for (const error of testInfo.errors) {
-    for (const field of ["message", "stack"] as const) {
-      error[field] = error[field]?.replace(/fill\("(?:[^"\\]|\\.)*"\)/gu, 'fill("[credential removed]")');
-    }
-    delete error.value;
-    delete (error as typeof error & { errorContext?: string }).errorContext;
-  }
-});
 
 export { expect };
