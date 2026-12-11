@@ -71,10 +71,23 @@ for (const expired of [false, true]) {
     test.setTimeout(expired ? 420_000 : 90_000);
     const user = await registerE2eUser(expired ? "e2e_logout_expired" : "e2e_logout");
     const metadata = await authMetadata();
-    const issued = page.waitForResponse((response) => response.url() === metadata.token_endpoint && response.request().method() === "POST")
-      .then((response) => response.json() as Promise<{ expires_in: number }>);
+    const issued = Promise.withResolvers<{ expires_in: number }>();
+    void issued.promise.catch(() => {});
+    // Read the real token response before returning it to the navigating browser.
+    await page.route(metadata.token_endpoint, async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      try {
+        const response = await route.fetch({ maxRedirects: 0 });
+        const { expires_in } = await response.json() as { expires_in: number };
+        issued.resolve({ expires_in });
+        await route.fulfill({ response });
+      } catch {
+        issued.reject(new Error("MAS token response could not be read before navigation"));
+        await route.abort();
+      }
+    });
     await loginViaUI(page, user, { deferKeySafe: true });
-    const tokenResponse = await issued;
+    const tokenResponse = await issued.promise;
     const session = await page.evaluate(() => JSON.parse(sessionStorage.getItem("telecrypt-io-ui:session")!) as Session);
     let refreshedSession: Session | null = null;
     try {
