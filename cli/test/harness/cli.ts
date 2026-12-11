@@ -61,8 +61,8 @@ export interface CliResult {
 }
 
 export interface RunCliOptions {
-  /** Test-only streaming observation, used to approve a local MAS device
-   * grant after the real CLI prints its verification code. */
+  /** Raw, in-memory protocol observation for local MAS approval. Diagnostics
+   * and retained output are sanitized separately. */
   onStderr?: (stderr: string) => void;
   /** Explicit stdin for commands that intentionally read it. */
   stdin?: string;
@@ -262,7 +262,7 @@ export function runCli(
         stdout += decoded;
       } else {
         stderr += decoded;
-        options.onStderr?.(sanitizeOutput(stderr));
+        options.onStderr?.(stderr);
       }
     };
     child.stdout.on("data", (d: Buffer) => append("stdout", d));
@@ -283,7 +283,7 @@ export function runCli(
       const finalStderr = stderrDecoder.end();
       if (finalStderr) {
         stderr += finalStderr;
-        options.onStderr?.(sanitizeOutput(stderr));
+        options.onStderr?.(stderr);
       }
       const captureFailures = captureFinalize(capture, code, signal);
       const primary = abortReason ?? childError;
@@ -317,10 +317,14 @@ export async function cliJson(
   env: Record<string, string>,
   options: RunCliOptions = {},
 ): Promise<{ code: number; json: Record<string, unknown>; stderr: string; stdout: string }> {
-  const result = await runCli([...args, "--json"], env, options);
+  let protocolStderr = "";
+  const result = await runCli([...args, "--json"], env, {
+    ...options,
+    onStderr: value => { protocolStderr = value; options.onStderr?.(value); },
+  });
   // On success the JSON payload is on stdout; on failure the final JSON object
   // line is on stderr (see output.ts), after any preserved diagnostics.
-  const source = result.code === 0 ? result.stdout : result.stderr;
+  const source = result.code === 0 ? result.stdout : protocolStderr;
   let json: Record<string, unknown>;
   try {
     json = parseJsonLine(source);
