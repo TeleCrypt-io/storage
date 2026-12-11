@@ -74,7 +74,7 @@ test("upload folder with nested tree", async ({ page }) => {
   try {
     await page.getByTestId("folder-input").setInputFiles(rootDir);
     await expect(page.getByTestId("upload-folder-button")).toBeEnabled({ timeout: 60000 });
-  
+
     await page.locator('[data-testid="subfolder-item"]', { hasText: "root" }).locator(".row-name-btn").click();
     await expect(page.locator('[data-testid="file-item"]', { hasText: "a.txt" })).toBeVisible({
       timeout: 20000,
