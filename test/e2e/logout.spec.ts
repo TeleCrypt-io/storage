@@ -45,17 +45,11 @@ async function expectUnknownTokenResponses(responses: Response[]): Promise<void>
 async function expectRotatedCredentialsPersisted(page: Page, rotated: Session | null): Promise<void> {
   expect(rotated).not.toBeNull();
   const stored = await sessionInTab(page);
-  expect(stored).toMatchObject({
-    accessToken: rotated!.accessToken,
-    refreshToken: rotated!.refreshToken,
-  });
+  expect(stored?.accessToken === rotated!.accessToken && stored?.refreshToken === rotated!.refreshToken).toBe(true);
   const pending = await page.evaluate(() => JSON.parse(
     sessionStorage.getItem("telecrypt-io-ui:pending-revocation")!,
   ) as Array<{ accessToken: string; refreshToken: string }>);
-  expect(pending[0]).toMatchObject({
-    accessToken: rotated!.accessToken,
-    refreshToken: rotated!.refreshToken,
-  });
+  expect(pending[0]?.accessToken === rotated!.accessToken && pending[0]?.refreshToken === rotated!.refreshToken).toBe(true);
   await expect(page.getByTestId("auth-error")).toContainText("Session cleanup is pending");
 }
 
@@ -118,14 +112,14 @@ for (const expired of [false, true]) {
       await page.getByTestId("logout").click();
       if (logoutResponses) {
         await expectUnknownTokenResponses(await logoutResponses.responses);
-        expect(refreshedSession!.accessToken).not.toBe(session.accessToken);
-        expect(refreshedSession!.refreshToken).not.toBe(session.refreshToken);
+        expect(refreshedSession!.accessToken === session.accessToken).toBe(false);
+        expect(refreshedSession!.refreshToken === session.refreshToken).toBe(false);
         await expectRotatedCredentialsPersisted(page, refreshedSession);
       }
       if (!expired) {
         await expect(page.getByTestId("oidc-login")).toBeEnabled();
         await expect(page.getByTestId("auth-error")).not.toBeVisible();
-        expect(await sessionInTab(page)).toBeNull();
+        expect(await sessionInTab(page) === null).toBe(true);
         const who = await fetch(`${HOMESERVER}/_matrix/client/v3/account/whoami`, {
           headers: { Authorization: `Bearer ${session.accessToken}` },
         });
@@ -181,8 +175,8 @@ test("logout and sign-in work when Matrix auth metadata omits optional revocatio
     await page.getByTestId("logout").click();
     await expectUnknownTokenResponses(await logoutResponses.responses);
     await expectRotatedCredentialsPersisted(page, refreshedSession.value ?? null);
-    expect(refreshedSession.value!.accessToken).not.toBe(session.accessToken);
-    expect(refreshedSession.value!.refreshToken).not.toBe(session.refreshToken);
+    expect(refreshedSession.value!.accessToken === session.accessToken).toBe(false);
+    expect(refreshedSession.value!.refreshToken === session.refreshToken).toBe(false);
     await expect(page.getByTestId("oidc-login")).toBeEnabled();
     const revocationResponse = page.waitForResponse((response) => response.url() === metadata.revocation_endpoint);
     await page.unroute("**/_matrix/client/**");

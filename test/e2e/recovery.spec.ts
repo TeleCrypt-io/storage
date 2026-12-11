@@ -100,7 +100,7 @@ test("first-use safe resumes the same key after reload and requires saved confir
   await expect(page.getByTestId("nav-vaults")).toBeDisabled();
   await page.reload();
   await expect(page.getByTestId("current-user")).toHaveText(user.userId, { timeout: 90_000 });
-  await expect(page.getByTestId("key-safe-recovery-key")).toHaveText(key!, { timeout: 60_000 });
+  await expect.poll(async () => await page.getByTestId("key-safe-recovery-key").textContent() === key, { timeout: 60_000 }).toBe(true);
   await expect(page.getByTestId("setup-key-safe")).not.toBeVisible();
   await expect(page.getByTestId("nav-vaults")).toBeDisabled();
   await confirmRecoveryKeySaved(page);
