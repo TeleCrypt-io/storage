@@ -488,6 +488,7 @@ describe("login", () => {
     expect(refresh).toBeDefined();
 
     await user.click(screen.getByTestId("logout"));
+    await waitFor(() => expect(screen.getByTestId("oidc-login")).toBeEnabled());
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(JSON.stringify({
         token_type: "Bearer",
