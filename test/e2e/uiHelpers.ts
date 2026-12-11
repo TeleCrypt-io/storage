@@ -44,12 +44,12 @@ const EXPECTED_LOCAL_CONSOLE = [
   /^Failed to load resource: the server responded with a status of 404 \(Not Found\) \(http:\/\/localhost:8008\/_matrix\/client\/v3\/user\/%40[^/]+\/account_data\/(?:m\.secret_storage\.default_key|m\.secret_storage\.key\.[^/]+|m\.cross_signing\.(?:master|self_signing|user_signing)|m\.megolm_backup\.v1)\)$/,
   /^Failed to load resource: the server responded with a status of 404 \(Not Found\) \(http:\/\/localhost:8008\/_matrix\/client\/unstable\/org\.matrix\.msc4143\/rtc\/transports\)$/,
   /^Adding default global (?:override|underride) push rule \.(?:org\.matrix\.msc3786\.rule\.room\.server_acl|org\.matrix\.msc3914\.rule\.room\.call)$/,
-  /^resetCrossSigning: Secret storage is not yet set up; not exporting keys to secret storage yet\. \(http:\/\/localhost:5173\/@vite\/client\)$/,
+  /^resetCrossSigning: Secret storage is not yet set up; not exporting keys to secret storage yet\.$/,
   // Safe initialization writes Matrix's existing signing/backup records before
   // timeline sync so a fresh login cannot decrypt history prematurely. The SDK
   // warning only concerns its in-memory account-data cache; reads are refreshed
   // from the homeserver before the crypto library imports these records.
-  /^Calling \x60setAccountData\x60 before the client is started: \x60getAccountData\x60 may return inconsistent results\. \(http:\/\/localhost:5173\/@vite\/client\)$/,
+  /^Calling \x60setAccountData\x60 before the client is started: \x60getAccountData\x60 may return inconsistent results\.$/,
   // Rust crypto can report this transiently while its own-device key query is
   // still in flight during initial Safe setup. Functional checks below still
   // require setup, sharing, and decryption to finish successfully.
