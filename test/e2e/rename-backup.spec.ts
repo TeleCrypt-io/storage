@@ -115,6 +115,12 @@ for (const failure of ["readback", "pointer", "success"] as const) test(`preserv
     await page.getByTestId("logout").click();
     await expect(page.getByTestId("shell-error")).toContainText("Keep this tab open", { timeout: 60000 });
     await page.unroute("**/_matrix/client/v3/room_keys/keys**");
+    // Removing the fault does not bypass the native backup engine's retry delay.
+    // Observe the accepted backup before asking logout to settle pending changes.
+    await expect.poll(async () => {
+      const token = await page.evaluate(() => JSON.parse(sessionStorage.getItem("telecrypt-io-ui:session")!).accessToken as string);
+      return (await page.request.get(backupUrl, { headers: { Authorization: `Bearer ${token}` } })).status();
+    }, { timeout: 60000 }).toBe(200);
     await page.getByTestId("logout").click();
     await expect(page.getByTestId("oidc-login")).toBeVisible({ timeout: 60000 });
     expect(listingWrites).toBe(1);
