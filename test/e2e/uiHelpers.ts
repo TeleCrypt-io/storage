@@ -81,19 +81,25 @@ export function auditConsole(page: Page, allowed: RegExp[] = []): ConsoleAudit {
  * into the Storage application. */
 async function completeMasOidcLogin(page: Page, user: E2eUser, authMetadata: LocalAuthMetadata): Promise<void> {
   const authOrigin = new URL(authMetadata.authorization_endpoint).origin;
-  await page.waitForURL((url) => url.origin === authOrigin, { timeout: 20_000 });
-  await page.getByLabel("Username").fill(user.localpart);
-  await page.getByLabel("Password").fill(user.password);
-  await page.getByRole("button", { name: "Continue" }).click();
-
-  // Each isolated browser context dynamically registers its own public OIDC
-  // client, so MAS normally asks for consent. Accept it when presented; an
-  // existing authorized client may instead redirect straight back to Storage.
+  const username = page.getByLabel("Username");
   const consentHeading = page.getByRole("heading", { name: /^Continue to / });
-  if (await consentHeading.isVisible({ timeout: 5_000 }).catch(() => false)) {
-    const consentCheckbox = page.locator('input[type="checkbox"]');
-    if (await consentCheckbox.isVisible().catch(() => false)) await consentCheckbox.check();
+  for (;;) {
+    const state = await Promise.any([
+      username.waitFor({ state: "visible", timeout: 20_000 }).then(() => "login"),
+      consentHeading.waitFor({ state: "visible", timeout: 20_000 }).then(() => "consent"),
+      page.getByTestId("current-user").waitFor({ state: "visible", timeout: 90_000 }).then(() => "signed-in"),
+    ]);
+    if (state === "signed-in") return;
+    if (new URL(page.url()).origin !== authOrigin) throw new Error("MAS login left its configured origin");
+    if (state === "login") {
+      await username.fill(user.localpart);
+      await page.getByLabel("Password").fill(user.password);
+    } else {
+      const consentCheckbox = page.locator('input[type="checkbox"]');
+      if (await consentCheckbox.isVisible()) await consentCheckbox.check();
+    }
     await page.getByRole("button", { name: "Continue" }).click();
+    await page.waitForLoadState("domcontentloaded");
   }
 }
 
