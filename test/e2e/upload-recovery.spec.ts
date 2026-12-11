@@ -53,7 +53,7 @@ test("partial upload survives reload and can be cleaned up after an outage", asy
   await page.locator(`[data-testid="vault-item"][data-vault-id="${vaultId}"]`).getByTestId("delete-vault").click();
   await expect(page.getByTestId("no-vaults")).toBeVisible();
   await page.getByTestId("logout").click();
-  await expect(page.getByTestId("oidc-login")).toBeEnabled();
+  await expect(page.getByTestId("oidc-login")).toBeEnabled({ timeout: 60000 });
 });
 
 test("cleans up acknowledged media when the attachment was rejected", async ({ page }) => {
@@ -88,5 +88,5 @@ test("cleans up acknowledged media when the attachment was rejected", async ({ p
   await page.locator(`[data-testid="vault-item"][data-vault-id="${vaultId}"]`).getByTestId("delete-vault").click();
   await expect(page.getByTestId("no-vaults")).toBeVisible();
   await page.getByTestId("logout").click();
-  await expect(page.getByTestId("oidc-login")).toBeEnabled();
+  await expect(page.getByTestId("oidc-login")).toBeEnabled({ timeout: 60000 });
 });

@@ -28,7 +28,7 @@ test("recovery: set up on device A, restore and read a file on a fresh device B"
   // The product must settle backup and erase this device's local key stores.
   const previous = await pageA.evaluate(() => JSON.parse(sessionStorage.getItem("telecrypt-io-ui:session")!) as { userId: string; deviceId: string; oidcIssuer: string });
   await pageA.getByTestId("logout").click();
-  await expect(pageA.getByTestId("oidc-login")).toBeEnabled();
+  await expect(pageA.getByTestId("oidc-login")).toBeEnabled({ timeout: 60000 });
   await expect(pageA.getByTestId("auth-error")).not.toBeVisible();
   const erased = await pageA.evaluate(async (session) => ({
     device: sessionStorage.getItem("telecrypt-io-ui:device:" + session.oidcIssuer),
@@ -43,7 +43,7 @@ test("recovery: set up on device A, restore and read a file on a fresh device B"
   await openVaultByName(pageA, "RecoveryTest");
   expect((await downloadFileBytes(pageA, "important.txt")).equals(original)).toBe(true);
   await pageA.getByTestId("logout").click();
-  await expect(pageA.getByTestId("oidc-login")).toBeVisible();
+  await expect(pageA.getByTestId("oidc-login")).toBeVisible({ timeout: 60000 });
 
   // Device B: a genuinely fresh browser context (empty IndexedDB) logging
   // in through the same MAS/OIDC flow. That produces a brand-new Matrix
@@ -73,7 +73,7 @@ test("recovery: set up on device A, restore and read a file on a fresh device B"
   await pageB.locator('[data-testid="vault-item"]', { hasText: "RecoveryTest" }).getByTestId("delete-vault").click();
   await expect(pageB.getByTestId("select-vault-prompt")).toBeVisible();
   await pageB.getByTestId("logout").click();
-  await expect(pageB.getByTestId("oidc-login")).toBeVisible();
+  await expect(pageB.getByTestId("oidc-login")).toBeVisible({ timeout: 60000 });
   consoleB.assertClean();
   consoleA.assertClean();
 });

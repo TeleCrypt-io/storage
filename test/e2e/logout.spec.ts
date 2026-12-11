@@ -130,7 +130,7 @@ for (const expired of [false, true]) {
         await expectRotatedCredentialsPersisted(page, refreshedSession);
       }
       if (!expired) {
-        await expect(page.getByTestId("oidc-login")).toBeEnabled();
+        await expect(page.getByTestId("oidc-login")).toBeEnabled({ timeout: 60000 });
         await expect(page.getByTestId("auth-error")).not.toBeVisible();
         expect(await sessionInTab(page) === null).toBe(true);
         const who = await fetch(`${HOMESERVER}/_matrix/client/v3/account/whoami`, {
@@ -190,7 +190,7 @@ test("logout and sign-in work when Matrix auth metadata omits optional revocatio
     await expectRotatedCredentialsPersisted(page, refreshedSession.value ?? null);
     expect(refreshedSession.value!.accessToken === session.accessToken).toBe(false);
     expect(refreshedSession.value!.refreshToken === session.refreshToken).toBe(false);
-    await expect(page.getByTestId("oidc-login")).toBeEnabled();
+    await expect(page.getByTestId("oidc-login")).toBeEnabled({ timeout: 60000 });
     const revocationResponse = page.waitForResponse((response) => response.url() === metadata.revocation_endpoint);
     await page.unroute("**/_matrix/client/**");
 

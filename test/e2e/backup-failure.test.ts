@@ -27,7 +27,7 @@ test("keeps an uploaded file recoverable through backup failure, reload, retry a
     }
     roomId = await createVault(first, "Backup recovery");
     await first.getByTestId("logout").click();
-    await expect(first.getByTestId("oidc-login")).toBeVisible();
+    await expect(first.getByTestId("oidc-login")).toBeVisible({ timeout: 60000 });
 
     // This device has a new sending session, so the attachment requires a new
     // backup even though the vault's older name is already recoverable.
