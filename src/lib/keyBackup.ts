@@ -1,4 +1,4 @@
-import { MutationPartialError, StorageError, type TeleCryptIOStorage } from "@telecrypt-io/storage";
+import { backedUpMutation, StorageError, type TeleCryptIOStorage } from "@telecrypt-io/storage";
 
 interface Target { treeId: string; fileId?: string; metadataEventId?: string }
 interface PendingBackup {
@@ -63,46 +63,17 @@ export function backedUp<Args extends unknown[], Result extends { id: string; ba
   return (storage: TeleCryptIOStorage, ...args: Args): Promise<Result> => {
     const value = state(storage);
     if (value.closing) return Promise.reject(new StorageError("Logout is finishing pending changes"));
-    const write = (async () => {
-      let result: Result;
-      try {
-        result = await operation(storage, ...args);
-      } catch (error) {
-        if (!(error instanceof MutationPartialError) || error.backupTargets.length === 0) throw error;
-        const targets = error.backupTargets.map((target) => ({ ...target }));
-        for (const target of targets) value.targets.set(targetKey(target), target);
-        persist(value);
-        try {
-          for (const target of targets) await settle(storage, value, target);
-        } catch (cause) {
-          throw new MutationPartialError(
-            error.operation,
-            error.completedIds,
-            "The encrypted change was accepted but its key backup is still pending. Keep this tab open and retry logging out when the connection recovers. Do not repeat the change or upload.",
-            {
-              cause: new AggregateError([error, cause], "partial change and key backup are incomplete"),
-              treeId: error.treeId,
-              backupTargets: targets,
-            },
-          );
+    const write = backedUpMutation(storage, () => operation(storage, ...args), label, {
+      fileTreeId: fileTree?.(args),
+      persist(targets, settled) {
+        for (const target of targets) {
+          const key = targetKey(target);
+          if (!settled) value.targets.set(key, target);
+          else if (value.targets.get(key) === target) value.targets.delete(key);
         }
-        throw error;
-      }
-      const target = result.backupTarget ?? (fileTree ? { treeId: fileTree(args), fileId: result.id } : { treeId: result.id });
-      value.targets.set(targetKey(target), target);
-      try {
         persist(value);
-        await settle(storage, value, target);
-      } catch (cause) {
-        throw new MutationPartialError(
-          `${label} key backup`, [result.id],
-          "Saved, but its decryption keys are not backed up yet. Keep this tab open and retry logging out " +
-          "when the connection recovers. Do not repeat the change or upload the file again.",
-          { cause, treeId: target.treeId, backupTargets: [target] },
-        );
-      }
-      return result;
-    })();
+      },
+    });
     value.writes.add(write);
     void write.finally(() => value.writes.delete(write)).catch(() => undefined);
     return write;

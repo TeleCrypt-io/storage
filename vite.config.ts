@@ -10,7 +10,7 @@ const baseCspDirectives = [
   "base-uri 'none'",
   "object-src 'none'",
   "script-src 'self' 'wasm-unsafe-eval'",
-  "style-src 'self' __TELECRYPT_PUBLIC_ASSET_ORIGIN__",
+  "style-src 'self'",
   "img-src 'self' __TELECRYPT_PUBLIC_ASSET_ORIGIN__",
   "form-action 'self'",
 ];
@@ -57,6 +57,7 @@ export default defineConfig(({ mode }) => ({
   ...(mode === "e2e" ? {
     server: {
       hmr: false,
+      forwardConsole: false,
       fs: {
         // The browser acceptance run links the task SDK checkout so its real
         // Matrix WASM asset is outside this Web checkout's default allowlist.

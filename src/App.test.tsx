@@ -1,3 +1,4 @@
+import { matrixEvents } from "./testMatrixEvents";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { act, render, renderHook, screen, waitFor, fireEvent } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -129,6 +130,8 @@ function fakeStorage(recoverySetup = true) {
     stopClient,
     startSync,
     getClient: () => ({
+      on: matrixEvents.on.bind(matrixEvents),
+      removeListener: matrixEvents.removeListener.bind(matrixEvents),
       getHomeserverUrl: () => "https://matrix.example.test",
       getUserId: () => "@alice:example.test",
       getDeviceId: () => "DEVICE",
@@ -204,6 +207,7 @@ async function openVault(
 }
 
 beforeEach(() => {
+  matrixEvents.removeAllListeners();
   localStorage.clear();
   sessionStorage.clear();
   session.clearPendingRevocation();
@@ -270,9 +274,9 @@ describe("formatOperationError", () => {
       new Error("backend detail\nAuthorization: Bearer access-token-secret"),
       new Error("response access_token=refresh-token-secret"),
     ], "backend request failed"));
-    expect(detail).toContain("backend detail\\u000a");
+    expect(detail).toContain("backend detail ");
     expect(detail).toContain("backend request failed");
-    expect(detail).toContain("[REDACTED]");
+    expect(detail).toContain("<redacted>");
     expect(detail).not.toContain("access-token-secret");
     expect(detail).not.toContain("refresh-token-secret");
 
@@ -291,10 +295,10 @@ describe("formatOperationError", () => {
     const nestedDetail = formatOperationError(nested);
     expect(nestedDetail).toContain("complete nested detail");
     expect(nestedDetail).toContain("status=503");
-    expect(nestedDetail).toContain("access_token=[REDACTED]");
-    expect(nestedDetail).toContain("userId=[REDACTED]");
-    expect(nestedDetail).toContain("email=[REDACTED]");
-    expect(nestedDetail).toContain("privateKey=[REDACTED]");
+    expect(nestedDetail).toContain("access_token=<redacted>");
+    expect(nestedDetail).toContain("userId=<redacted>");
+    expect(nestedDetail).toContain("email=<redacted>");
+    expect(nestedDetail).toContain("privateKey=<redacted>");
     expect(nestedDetail).not.toContain("nested-token-secret");
     expect(nestedDetail).not.toContain("@alice:localhost");
     expect(nestedDetail).not.toContain("alice@example.test");
@@ -305,7 +309,7 @@ describe("formatOperationError", () => {
     named.stack = "BackendFailure: named failure\n    at provider boundary";
     const namedDetail = formatOperationError(named);
     expect(namedDetail).toContain("name=BackendFailure");
-    expect(namedDetail).toContain("stack=BackendFailure: named failure\\u000a");
+    expect(namedDetail).toContain("stack=BackendFailure: named failure ");
 
   });
 

@@ -278,6 +278,20 @@ describe("server-side key backup settling", () => {
     expect(client.listenerCount(CryptoEvent.KeyBackupSessionsRemaining)).toBe(0);
   });
 
+  it("observes zero emitted while backup status is being queried", async () => {
+    const client = new EventEmitter();
+    const storage = {
+      getClient: () => Object.assign(client, { getCrypto: () => ({
+        getActiveSessionBackupVersion: async () => {
+          client.emit(CryptoEvent.KeyBackupSessionsRemaining, 0);
+          return "1";
+        },
+      }) }),
+    } as never;
+    await expect(waitForBackupSettled(storage, 100)).resolves.toBeUndefined();
+    expect(client.listenerCount(CryptoEvent.KeyBackupSessionsRemaining)).toBe(0);
+  });
+
   it("cancels a pending backup wait and removes its listener", async () => {
     const client = new EventEmitter();
     const controller = new AbortController();

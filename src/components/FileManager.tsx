@@ -1,3 +1,4 @@
+import { observeStorage } from "../lib/observeStorage";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useStorage } from "../context/StorageContext";
 import * as core from "../lib/core";
@@ -14,7 +15,6 @@ import {
 import { DetailsPanel, type Selection } from "./DetailsPanel";
 import { VaultContents } from "./VaultContents";
 
-const POLL_MS = 2500;
 const UNTITLED = "Untitled vault";
 
 function uniqueUntitledName(existing: VaultInfo[]): string {
@@ -253,23 +253,9 @@ export function FileManager() {
     if (treeCreationCountRef.current === 0) void refreshVaults();
   }, [refreshVaults]);
 
-  useEffect(() => {
-    let stopped = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const poll = async () => {
-      if (!mutationInflightRef.current && treeCreationCountRef.current === 0) {
-        await refreshVaults();
-      }
-      if (!stopped) timer = setTimeout(() => void poll(), POLL_MS);
-    };
-    // The refresh callback is guarded before every state update.
-    // oxlint-disable-next-line react/set-state-in-effect
-    void poll();
-    return () => {
-      stopped = true;
-      if (timer !== undefined) clearTimeout(timer);
-    };
-  }, [refreshVaults]);
+  useEffect(() => observeStorage(storage, async () => {
+    if (!mutationInflightRef.current && treeCreationCountRef.current === 0) await refreshVaults();
+  }), [storage, refreshVaults]);
 
   const currentFolder = folderPath[folderPath.length - 1];
   const currentTree = currentFolder ?? rootVault;

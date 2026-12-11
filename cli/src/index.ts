@@ -80,73 +80,17 @@ async function withBackedUpMutation<T extends { id: string; backupTarget?: { tre
   label: string,
   fileTreeId?: string,
 ): Promise<T> {
-  let result: T;
-  try {
-    result = await opened.run(operation, label, undefined, { settleAfterCancellation: true });
-  } catch (error) {
-    if (!(error instanceof core.MutationPartialError) || error.backupTargets.length === 0) throw error;
-    try {
-      await opened.persist();
-    } catch (persistenceError) {
-      throw new core.MutationPartialError(error.operation, error.completedIds,
-        "the encrypted change was accepted but its local crypto state could not be saved",
-        { cause: new AggregateError([error, persistenceError]), treeId: error.treeId, backupTargets: error.backupTargets });
-    }
-    try {
-      for (const target of error.backupTargets) {
-        await opened.run(
-          (signal) => opened.storage.waitForKeyBackup(target.treeId, target.fileId,
-            { signal, ...(target.metadataEventId ? { metadataEventId: target.metadataEventId } : {}) }),
-          "key backup settlement",
-          25_000,
-        );
-      }
-    } catch (backupError) {
-      throw new core.MutationPartialError(
-        error.operation,
-        error.completedIds,
-        "the encrypted change was accepted but its key backup is still pending. Keep this profile and retry backup; do not repeat the change or upload.",
-        {
-          cause: new AggregateError([error, backupError], "partial change and key backup are incomplete"),
-          treeId: error.treeId,
-          backupTargets: error.backupTargets,
-        },
-      );
+  return opened.run((signal) => core.backedUpMutation(
+    opened.storage,
+    () => operation(signal),
+    label,
+    { fileTreeId, signal, persist: (_targets, settled) => settled ? undefined : opened.persist() },
+  ), label, undefined, { settleAfterCancellation: true }).catch((error: unknown) => {
+    if (error instanceof core.MutationPartialError && error.backupTargets.length) {
+      error.message += " Retry backup with `telecrypt-io storage key-safe setup`; do not repeat the mutation.";
     }
     throw error;
-  }
-  const target = result.backupTarget ?? { treeId: fileTreeId ?? result.id, ...(fileTreeId ? { fileId: result.id } : {}) };
-  try {
-    await opened.persist();
-  } catch (error) {
-    throw new core.MutationPartialError(label, [result.id],
-      "the mutation committed but its local crypto state could not be saved",
-      { cause: error, treeId: target.treeId, backupTargets: [target] });
-  }
-  try {
-    const settlement = await opened.run(
-      (signal) => opened.storage.waitForKeyBackup(target.treeId, target.fileId,
-        { signal, ...(target.metadataEventId ? { metadataEventId: target.metadataEventId } : {}) }),
-      "key backup settlement",
-      25_000,
-    );
-    if (settlement !== "backed_up" && settlement !== "deleted") {
-      throw new StorageError("key backup target has not settled");
-    }
-  } catch (error) {
-    throw new core.MutationPartialError(
-      label,
-      [result.id],
-      `the mutation committed (${result.id}), but key backup did not finish. Keep this profile and run ` +
-      "`telecrypt-io storage key-safe setup` to retry backup; do not repeat the mutation.",
-      {
-        cause: error,
-        treeId: target.treeId,
-        backupTargets: [target],
-      },
-    );
-  }
-  return result;
+  });
 }
 
 function openProfileStorage(signal: AbortSignal): Promise<OpenedStorage> {

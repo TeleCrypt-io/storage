@@ -1,3 +1,4 @@
+import { observeStorage } from "../lib/observeStorage";
 import {
   useCallback,
   useEffect,
@@ -20,7 +21,6 @@ import {
 import { savePendingUpload, clearPendingUpload, type PendingUpload } from "../lib/pendingUploads";
 import type { Selection } from "./DetailsPanel";
 
-const POLL_MS = 2500;
 const UNTITLED_SUBFOLDER = "Untitled folder";
 
 type MutationIdentity = {
@@ -296,21 +296,7 @@ export function VaultContents({
     }
   }, [accountSignal, storage, treeId]);
 
-  useEffect(() => {
-    let stopped = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const poll = async () => {
-      await refresh();
-      if (!stopped) timer = setTimeout(() => void poll(), POLL_MS);
-    };
-    // The refresh callback is guarded before every state update.
-    // oxlint-disable-next-line react/set-state-in-effect
-    void poll();
-    return () => {
-      stopped = true;
-      if (timer !== undefined) clearTimeout(timer);
-    };
-  }, [refresh]);
+  useEffect(() => observeStorage(storage, refresh, treeId), [storage, refresh, treeId]);
 
   function reportUploadFailure(operation: MutationIdentity, error: unknown) {
     if (error instanceof core.MutationPartialError && error.operation === "file upload") {

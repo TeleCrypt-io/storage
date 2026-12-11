@@ -26,12 +26,11 @@ const csp = [
   "base-uri 'none'",
   "object-src 'none'",
   "script-src 'self' 'wasm-unsafe-eval'",
-  `style-src 'self' ${publicAssetOrigin}`,
+  "style-src 'self'",
   `img-src 'self' ${publicAssetOrigin}`,
   "form-action 'self'",
-  // Matrix advertises OAuth endpoints at runtime, so the trusted homeserver
-  // and the separate OIDC issuer must both remain reachable.
-  "connect-src 'self' https:",
+  // Discovery and the configured Matrix/OIDC endpoints only.
+  `connect-src 'self' https://${serverName} https://backend.${serverName}`,
 ].join("; ");
 
 function replaceInFile(file, replacements) {

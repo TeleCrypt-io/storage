@@ -592,7 +592,7 @@ describe("beginOidcLogin stable device id", () => {
     expect(caught).toMatchObject({
       message: "Sign-in failed",
       cause: expect.objectContaining({
-        message: expect.stringContaining("provider access_token=[REDACTED]\\u000afull detail"),
+        message: expect.stringContaining('provider access_token="<redacted>" full detail'),
       }),
     });
     expect((caught as Error).cause).not.toBe(exchangeError);

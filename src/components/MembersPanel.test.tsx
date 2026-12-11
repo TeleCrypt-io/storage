@@ -1,3 +1,4 @@
+import { matrixEvents } from "../testMatrixEvents";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -22,7 +23,6 @@ vi.mock("../lib/core", async () => {
   };
 });
 
-const POLL_MS = 4000;
 const ALL_MEMBER_ACTIONS: core.MemberActionCapabilities = {
   canShare: { viewer: true, editor: true, owner: true },
   canChangeRole: { viewer: true, editor: true, owner: true },
@@ -31,7 +31,7 @@ const ALL_MEMBER_ACTIONS: core.MemberActionCapabilities = {
 const useStorageMock = vi.mocked(useStorage);
 
 function fakeStorage() {
-  return { keys: {} };
+  return { keys: {}, getClient: () => matrixEvents };
 }
 
 function deferred<T>() {
@@ -45,6 +45,7 @@ function deferred<T>() {
 }
 
 beforeEach(() => {
+  matrixEvents.removeAllListeners();
   vi.clearAllMocks();
   vi.mocked(core.getVaultOwnership).mockReturnValue({ status: "owner" });
   vi.mocked(core.getVaultDetails).mockResolvedValue({
@@ -81,7 +82,7 @@ describe("MembersPanel access state", () => {
     expect(screen.getByTestId("member-item")).toHaveAttribute("data-user-id", "@bob:localhost:8008");
 
     await act(async () => {
-      vi.advanceTimersByTime(POLL_MS);
+      matrixEvents.emit("sync", "SYNCING");
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -220,7 +221,7 @@ describe("MembersPanel access state", () => {
     fireEvent.click(screen.getByTestId("share-submit"));
     await act(async () => vi.advanceTimersByTimeAsync(0));
     expect(screen.getByTestId("members-error")).toHaveTextContent("Invite may have completed");
-    await act(async () => vi.advanceTimersByTimeAsync(POLL_MS * 2));
+    await act(async () => matrixEvents.emit("sync", "SYNCING"));
     expect(screen.getByTestId("members-error")).toHaveTextContent("Invite may have completed");
   });
 

@@ -1,3 +1,4 @@
+import "./product.css";
 import { acquireStorageTabLock, showTabLockNotice } from "./lib/tabLock";
 
 async function bootstrap(): Promise<void> {

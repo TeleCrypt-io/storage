@@ -50,7 +50,7 @@ function rawErrorMessage(error: unknown): string {
   const details = error as Error & { code?: unknown; errcode?: unknown; status?: unknown; statusCode?: unknown; treeId?: unknown; backupTargets?: unknown };
   for (const key of ["code", "errcode", "status", "statusCode", "treeId"] as const) {
     const value = details[key];
-    if (typeof value === "string" || typeof value === "number") parts.push(`${key}: ${value}`);
+    if (typeof value === "string" || typeof value === "number") parts.push(`${key === "code" ? "errorCode" : key}: ${value}`);
   }
   if (error instanceof MutationPartialError) parts.push(`completedIds: ${error.completedIds.join(", ")}`);
   if (error instanceof MutationPartialError && error.backupTargets.length > 0) {

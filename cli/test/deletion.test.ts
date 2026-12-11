@@ -82,7 +82,7 @@ describe("CLI authoritative deletion refusals", () => {
       "Error: cannot delete a nonempty vault or folder; delete its files and empty child folders first",
     ));
     expect(diagnostic).toEqual(expect.stringContaining(`treeId: ${treeId}`));
-    expect(diagnostic).toEqual(expect.stringContaining("code: NON_EMPTY_TREE"));
+    expect(diagnostic).toEqual(expect.stringContaining("errorCode: NON_EMPTY_TREE"));
     expect(mocks[operation]).toHaveBeenCalledWith(
       storage,
       treeId,

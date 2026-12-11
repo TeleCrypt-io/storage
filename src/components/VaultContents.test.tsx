@@ -1,3 +1,4 @@
+import { matrixEvents } from "../testMatrixEvents";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -39,7 +40,7 @@ function deferred<T>() {
 }
 
 function fakeStorage() {
-  return { keys: {} };
+  return { keys: {}, getClient: () => matrixEvents };
 }
 
 const useStorageMock = vi.mocked(useStorage);
@@ -102,6 +103,7 @@ function renderContents(
 }
 
 beforeEach(() => {
+  matrixEvents.removeAllListeners();
   vi.clearAllMocks();
   useStorageMock.mockReturnValue({
     storage: fakeStorage(),

@@ -1,3 +1,4 @@
+import { observeStorage } from "../lib/observeStorage";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useStorage } from "../context/StorageContext";
 import * as core from "../lib/core";
@@ -6,7 +7,6 @@ import { formatOperationError } from "../lib/formatOperationError";
 import { withAccountSignal } from "../lib/accountOperation";
 import { isRuntimeMatrixUserId, MAX_MATRIX_ID_BYTES } from "../lib/session";
 
-const POLL_MS = 4000;
 
 function displayName(userId: string): string {
   const local = userId.split(":")[0]?.replace(/^@/, "") ?? userId;
@@ -111,21 +111,7 @@ export function MembersPanel({ vaultId }: { vaultId: string }) {
     }
   }, [accountSignal, storage, vaultId]);
 
-  useEffect(() => {
-    let stopped = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const poll = async () => {
-      await refresh();
-      if (!stopped) timer = setTimeout(() => void poll(), POLL_MS);
-    };
-    // The refresh callback is guarded before every state update.
-    // oxlint-disable-next-line react/set-state-in-effect
-    void poll();
-    return () => {
-      stopped = true;
-      if (timer !== undefined) clearTimeout(timer);
-    };
-  }, [refresh]);
+  useEffect(() => observeStorage(storage, refresh, vaultId), [storage, refresh, vaultId]);
 
   useEffect(() => {
     const targetUserId = shareUserId.trim();

@@ -1,3 +1,4 @@
+import { observeStorage } from "../lib/observeStorage";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useStorage } from "../context/StorageContext";
 import * as core from "../lib/core";
@@ -145,21 +146,7 @@ export function DetailsPanel({
     accountSignal,
   ]);
 
-  useEffect(() => {
-    let stopped = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const poll = async () => {
-      await refresh();
-      if (!stopped) timer = setTimeout(() => void poll(), 4000);
-    };
-    // The refresh callback is guarded before every state update.
-    // oxlint-disable-next-line react/set-state-in-effect
-    void poll();
-    return () => {
-      stopped = true;
-      if (timer !== undefined) clearTimeout(timer);
-    };
-  }, [refresh]);
+  useEffect(() => observeStorage(storage, refresh, treeId), [storage, refresh, treeId]);
 
   return (
     <aside className="right-panel" data-testid="details-panel">

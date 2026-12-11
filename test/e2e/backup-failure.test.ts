@@ -58,7 +58,7 @@ test("keeps an uploaded file recoverable through backup failure, reload, retry a
     await second.getByTestId("logout").click();
     await expect(second.getByTestId("shell-error")).toContainText("Keep this tab open", { timeout: 60000 });
     await expect(second.getByTestId("current-user")).toBeVisible();
-    await expect(second.getByTestId("vault-detail-error")).toContainText("Do not repeat");
+    await expect(second.getByTestId("vault-detail-error")).toContainText(/do not repeat/iu);
     expect(backupAttempts).toBeGreaterThan(0);
 
     // Pending identifiers survive a reload of this device's session.

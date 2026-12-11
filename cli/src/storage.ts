@@ -493,19 +493,10 @@ export async function openStorage(
   return createOpenedStorage(storage, session, dir, lock, ownsLock, refreshState, signal);
 }
 
-/**
- * If server-side key backup is active for this account, waits (bounded) for
- * the SDK's backup engine to report zero sessions remaining to
- * upload. This matters specifically because a CLI command is a *short-lived
- * process*: the backup engine deliberately fire-and-forgets its upload loop
- * with a randomised 0-10s startup jitter (to avoid a multi-device thundering
- * herd), so a command that creates a new megolm session (Safe setup,
- * metadata, or a file upload once recovery is already set up) and then exits
- * immediately can easily outrun that loop, leaving the new key silently
- * absent from the backup — recoverable-looking but not actually recoverable.
- * A timeout is an error: the command must not report success while a key may
- * still be missing from the server-side backup.
- */
+/** Wait for the native backup engine before a short-lived command exits.
+ * Subscribe before querying status: that query can itself emit the final zero.
+ * New mutations clear the startup observation so an old zero cannot settle them.
+ * A bounded timeout preserves the profile for a later retry. */
 export async function waitForBackupSettled(
   storage: TeleCryptIOStorage,
   timeoutMs = 20000,
@@ -517,55 +508,61 @@ export async function waitForBackupSettled(
   if (signal.aborted) throw new StorageError("operation cancelled");
   const deadline = Date.now() + timeoutMs;
   const client = storage.getClient();
-  const active = await boundedStorageOperation(
-    (_operationSignal) => client.getCrypto()?.getActiveSessionBackupVersion() ?? Promise.resolve(null),
-    timeoutMs,
-    signal,
-    "key backup setup status did not become available before timeout; retry the command",
-    () => {
-      const stoppable = client as unknown as { stopClient?: () => void };
-      stoppable.stopClient?.();
-    },
-  );
-  if (signal.aborted) throw new StorageError("operation cancelled");
-  if (!active) return;
+  let remaining = backupObservations.get(storage)?.remaining;
+  const observe = (value: number) => { remaining = value; };
+  client.on(CryptoEvent.KeyBackupSessionsRemaining, observe);
+  try {
 
-  const remainingTimeout = deadline - Date.now();
-  if (remainingTimeout <= 0) {
-    throw new StorageError("key backup did not settle before timeout; retry the command");
-  }
-  await new Promise<void>((resolve, reject) => {
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const finish = (error?: Error) => {
-      if (settled) return;
-      settled = true;
-      client.removeListener(CryptoEvent.KeyBackupSessionsRemaining, onRemaining);
-      signal.removeEventListener("abort", onAbort);
-      if (timer !== undefined) clearTimeout(timer);
-      if (error) reject(error);
-      else resolve();
-    };
-    const onRemaining = (remaining: number) => {
-      if (remaining === 0) finish();
-    };
-    const onAbort = () => finish(new StorageError("operation cancelled"));
-    if (signal.aborted) {
-      onAbort();
-      return;
-    }
-    client.on(CryptoEvent.KeyBackupSessionsRemaining, onRemaining);
-    signal.addEventListener("abort", onAbort, { once: true });
-    timer = setTimeout(
-      () => finish(new StorageError("key backup did not settle before timeout; retry the command")),
-      remainingTimeout,
+    const active = await boundedStorageOperation(
+      (_operationSignal) => client.getCrypto()?.getActiveSessionBackupVersion() ?? Promise.resolve(null),
+      timeoutMs,
+      signal,
+      "key backup setup status did not become available before timeout; retry the command",
+      () => {
+        const stoppable = client as unknown as { stopClient?: () => void };
+        stoppable.stopClient?.();
+      },
     );
-    // The startup observer may have seen the zero event between the recovery
-    // status check and this listener registration. Recheck after both
-    // listeners are installed so that interleaving cannot turn settled backup
-    // into a false timeout.
-    if (backupObservations.get(storage)?.remaining === 0) finish();
-  });
+    if (signal.aborted) throw new StorageError("operation cancelled");
+    if (!active) return;
+
+    const remainingTimeout = deadline - Date.now();
+    if (remainingTimeout <= 0) {
+      throw new StorageError("key backup did not settle before timeout; retry the command");
+    }
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        client.removeListener(CryptoEvent.KeyBackupSessionsRemaining, onRemaining);
+        signal.removeEventListener("abort", onAbort);
+        if (timer !== undefined) clearTimeout(timer);
+        if (error) reject(error);
+        else resolve();
+      };
+      const onRemaining = (remaining: number) => {
+        if (remaining === 0) finish();
+      };
+      const onAbort = () => finish(new StorageError("operation cancelled"));
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      client.on(CryptoEvent.KeyBackupSessionsRemaining, onRemaining);
+      signal.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(
+        () => finish(new StorageError("key backup did not settle before timeout; retry the command")),
+        remainingTimeout,
+      );
+      // The startup observer may have seen the zero event between the recovery
+      // status check and this listener registration. Recheck after both
+      // listeners are installed so that interleaving cannot turn settled backup
+      // into a false timeout.
+      if (remaining === 0) finish();
+    });
+  } finally { client.removeListener(CryptoEvent.KeyBackupSessionsRemaining, observe); }
 }
 
 /** Used by login: builds storage for a brand-new session and

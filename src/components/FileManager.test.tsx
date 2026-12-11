@@ -1,3 +1,4 @@
+import { matrixEvents } from "../testMatrixEvents";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
@@ -34,7 +35,6 @@ vi.mock("../lib/core", async () => {
   };
 });
 
-const POLL_MS = 2500;
 const ALL_TREE_ACTIONS: core.TreeActionCapabilities = {
   renameTree: true,
   uploadFile: true,
@@ -57,6 +57,7 @@ function deferred<T>() {
 function fakeStorage(name: string) {
   return {
     name,
+    getClient: () => matrixEvents,
     keySafe: { getStatus: vi.fn().mockResolvedValue({ state: "ready" }) },
   } as unknown as TeleCryptIOStorage;
 }
@@ -71,6 +72,7 @@ async function flush() {
 const useStorageMock = vi.mocked(useStorage);
 
 beforeEach(() => {
+  matrixEvents.removeAllListeners();
   sessionStorage.clear();
   localStorage.clear();
   vi.clearAllMocks();
@@ -206,7 +208,7 @@ describe("FileManager refresh identity", () => {
 
     expect(screen.getByTestId("rename-vault")).toBeInTheDocument();
     await act(async () => {
-      vi.advanceTimersByTime(POLL_MS);
+      matrixEvents.emit("sync", "SYNCING");
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -306,7 +308,7 @@ describe("FileManager refresh identity", () => {
     expect(screen.getByTestId("delete-vault")).toBeInTheDocument();
 
     await act(async () => {
-      vi.advanceTimersByTime(POLL_MS);
+      matrixEvents.emit("sync", "SYNCING");
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -360,7 +362,7 @@ describe("FileManager refresh identity", () => {
     expect(screen.getByTestId("vault-detail")).toHaveAttribute("data-vault-id", "!vault:localhost");
 
     await act(async () => {
-      vi.advanceTimersByTime(POLL_MS);
+      matrixEvents.emit("sync", "SYNCING");
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -395,7 +397,7 @@ describe("FileManager refresh identity", () => {
     expect(refreshCount).toBe(1);
 
     await act(async () => {
-      vi.advanceTimersByTime(POLL_MS);
+      matrixEvents.emit("sync", "SYNCING");
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -412,7 +414,7 @@ describe("FileManager refresh identity", () => {
     expect(screen.queryByTestId("vault-list-error")).not.toBeInTheDocument();
 
     await act(async () => {
-      vi.advanceTimersByTime(POLL_MS);
+      matrixEvents.emit("sync", "SYNCING");
       await Promise.resolve();
       await Promise.resolve();
       await Promise.resolve();
@@ -517,7 +519,7 @@ describe("FileManager refresh identity", () => {
 
     for (let i = 0; i < 2; i += 1) {
       await act(async () => {
-        vi.advanceTimersByTime(POLL_MS);
+        matrixEvents.emit("sync", "SYNCING");
         await Promise.resolve();
         await Promise.resolve();
       });
@@ -621,7 +623,7 @@ describe("FileManager refresh identity", () => {
     await flush();
     expect(within(screen.getByTestId("vault-list")).getByText("Local name")).toBeInTheDocument();
     snapshot = [{ id: "!created:localhost", name: "Changed elsewhere" }];
-    await act(async () => vi.advanceTimersByTimeAsync(POLL_MS));
+    await act(async () => matrixEvents.emit("sync", "SYNCING"));
     expect(screen.queryByText("Local name")).not.toBeInTheDocument();
     expect(within(screen.getByTestId("vault-list")).getByText("Changed elsewhere")).toBeInTheDocument();
   });
@@ -635,13 +637,13 @@ describe("FileManager refresh identity", () => {
     await flush();
     fireEvent.click(screen.getByTestId("create-vault"));
     await flush();
-    await act(async () => vi.advanceTimersByTimeAsync(POLL_MS));
+    await act(async () => matrixEvents.emit("sync", "SYNCING"));
     expect(screen.getByTestId("vault-list-error")).toHaveTextContent("Creation may have completed");
     vi.mocked(core.listVaults).mockRejectedValueOnce(new Error("List unavailable"));
-    await act(async () => vi.advanceTimersByTimeAsync(POLL_MS));
+    await act(async () => matrixEvents.emit("sync", "SYNCING"));
     expect(screen.getByTestId("vault-list-error")).toHaveTextContent("Creation may have completed");
     expect(screen.getByTestId("vault-list-error")).toHaveTextContent("List unavailable");
-    await act(async () => vi.advanceTimersByTimeAsync(POLL_MS));
+    await act(async () => matrixEvents.emit("sync", "SYNCING"));
     expect(screen.getByTestId("vault-list-error")).toHaveTextContent("Creation may have completed");
     expect(screen.getByTestId("vault-list-error")).not.toHaveTextContent("List unavailable");
   });
@@ -745,7 +747,7 @@ describe("FileManager refresh identity", () => {
     fireEvent.keyDown(screen.getByTestId("rename-vault-input"), { key: "Escape" });
     expect(within(screen.getByTestId("vault-list")).getByText("Already renamed elsewhere")).toBeInTheDocument();
     vi.mocked(core.listVaults).mockResolvedValue([]);
-    await act(async () => vi.advanceTimersByTimeAsync(POLL_MS));
+    await act(async () => matrixEvents.emit("sync", "SYNCING"));
     expect(screen.queryByTestId("vault-item")).not.toBeInTheDocument();
     expect(screen.queryByTestId("vault-detail")).not.toBeInTheDocument();
   });

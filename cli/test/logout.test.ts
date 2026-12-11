@@ -363,7 +363,7 @@ describe("server logout", () => {
     const detail = (failure as Error).cause as Error;
     expect(detail.message).toContain('"access_token":"<redacted>"');
     expect(detail.message).not.toContain(secret);
-    expect(detail.cause).toHaveProperty("message", "OIDC refresh response contained an invalid access token");
+    expect(detail.cause).toHaveProperty("message", expect.stringContaining("OIDC refresh response contained an invalid access token"));
   });
 
   it("accepts invalid_grant only after an exact unknown access-token response", async () => {

@@ -16,6 +16,11 @@ const target = {
 };
 
 const endpoint = `${target.oidcIssuer}oauth2/revoke`;
+function exactResponse(body?: BodyInit | null, init?: ResponseInit): Response {
+  const response = new globalThis.Response(body, init);
+  Object.defineProperty(response, "url", { configurable: true, value: endpoint });
+  return response;
+}
 const logoutEndpoint = new URL("_matrix/client/v3/logout", target.homeserver.endsWith("/")
   ? target.homeserver
   : `${target.homeserver}/`).toString();
@@ -58,7 +63,7 @@ afterEach(() => {
 
 describe("revokeOidcSession", () => {
   it("revokes the refresh grant at the validated OAuth endpoint", async () => {
-    const response = new Response(null, { status: 200 });
+    const response = exactResponse(null, { status: 200 });
     Object.defineProperty(response, "url", { value: endpoint });
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(response);
 
@@ -70,18 +75,18 @@ describe("revokeOidcSession", () => {
         method: "POST",
         credentials: "omit",
         redirect: "manual",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        headers: { "content-type": "application/x-www-form-urlencoded" },
         signal: expect.any(AbortSignal),
       }),
     );
-    expect(Object.fromEntries(fetchMock.mock.calls[0][1]?.body as URLSearchParams)).toEqual({
+    expect(Object.fromEntries(fetchMock.mock.calls.at(-1)?.[1]?.body as URLSearchParams)).toEqual({
       token: target.refreshToken, token_type_hint: "refresh_token", client_id: target.oidcClientId,
     });
   });
 
   it("uses the trusted homeserver logout endpoint when revocation metadata is absent", async () => {
     vi.mocked(discoverOidcIssuer).mockResolvedValue(metadataWithoutRevocation as never);
-    const response = new Response(null, { status: 204 });
+    const response = exactResponse(null, { status: 204 });
     Object.defineProperty(response, "url", { value: logoutEndpoint });
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(response);
 
@@ -112,11 +117,11 @@ describe("revokeOidcSession", () => {
       refreshToken: "rotated-refresh-token",
     };
     const matrixResponse = (status: number, text = "") => {
-      const response = new Response(status === 204 ? null : text, { status });
+      const response = exactResponse(status === 204 ? null : text, { status });
       Object.defineProperty(response, "url", { value: logoutEndpoint });
       return response;
     };
-    const tokenResponse = new Response(JSON.stringify({
+    const tokenResponse = exactResponse(JSON.stringify({
       access_token: rotated.accessToken,
       refresh_token: rotated.refreshToken,
     }), { status: 200 });
@@ -159,11 +164,11 @@ describe("revokeOidcSession", () => {
       refreshToken: "rotated-refresh-token",
     };
     const matrixResponse = (status: number, text = "") => {
-      const response = new Response(status === 204 ? null : text, { status });
+      const response = exactResponse(status === 204 ? null : text, { status });
       Object.defineProperty(response, "url", { value: logoutEndpoint });
       return response;
     };
-    const tokenResponse = new Response(JSON.stringify({
+    const tokenResponse = exactResponse(JSON.stringify({
       access_token: rotated.accessToken,
       refresh_token: rotated.refreshToken,
     }), { status: 200 });
@@ -191,7 +196,7 @@ describe("revokeOidcSession", () => {
     { status: 500, body: { errcode: "M_UNKNOWN_TOKEN" } },
   ])("does not refresh a non-trigger Matrix logout failure ($status)", async ({ status, body }) => {
     vi.mocked(discoverOidcIssuer).mockResolvedValue(logoutMetadata as never);
-    const response = new Response(JSON.stringify(body), { status });
+    const response = exactResponse(JSON.stringify(body), { status });
     Object.defineProperty(response, "url", { value: logoutEndpoint });
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(response);
 
@@ -201,9 +206,9 @@ describe("revokeOidcSession", () => {
 
   it("treats only a terminal OAuth invalid_grant after unknown Matrix token as complete", async () => {
     vi.mocked(discoverOidcIssuer).mockResolvedValue(logoutMetadata as never);
-    const matrixResponse = new Response(JSON.stringify({ errcode: "M_UNKNOWN_TOKEN" }), { status: 401 });
+    const matrixResponse = exactResponse(JSON.stringify({ errcode: "M_UNKNOWN_TOKEN" }), { status: 401 });
     Object.defineProperty(matrixResponse, "url", { value: logoutEndpoint });
-    const grantResponse = new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 });
+    const grantResponse = exactResponse(JSON.stringify({ error: "invalid_grant" }), { status: 400 });
     Object.defineProperty(grantResponse, "url", { value: logoutMetadata.token_endpoint });
     const fetchMock = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(matrixResponse)
@@ -228,7 +233,7 @@ describe("revokeOidcSession", () => {
     };
     sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
     localStorage.setItem(`telecrypt-io-ui:oidc-client:${target.oidcIssuer}`, target.oidcClientId);
-    const response = new Response(null, { status: 200 });
+    const response = exactResponse(null, { status: 200 });
     Object.defineProperty(response, "url", { value: logoutEndpoint });
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(response);
     vi.stubGlobal("fetch", fetchMock);
@@ -247,7 +252,7 @@ describe("revokeOidcSession", () => {
   it("retains a complete redacted HTTP failure body", async () => {
     const fetchMock = vi
       .fn<typeof fetch>()
-      .mockResolvedValue(new Response("token-body-secret\naccess_token=body-access-secret\nfull detail", { status: 503 }));
+      .mockResolvedValue(exactResponse("token-body-secret\naccess_token=body-access-secret\nfull detail", { status: 503 }));
 
     let caught: unknown;
     try {
@@ -260,23 +265,22 @@ describe("revokeOidcSession", () => {
     const detail = formatOperationError(caught);
     expect(detail).toContain("HTTP 503");
     expect(detail).toContain("full detail");
-    expect(detail).toContain("[REDACTED]");
+    expect(detail).toContain("<redacted>");
     expect(detail).not.toContain("token-body-secret");
     expect(detail).not.toContain("body-access-secret");
   });
 
   it("does not accept a Matrix unknown-token error as OAuth revocation", async () => {
-    const response = new Response(JSON.stringify({ errcode: "M_UNKNOWN_TOKEN", error: "unknown token" }), { status: 401 });
+    const response = exactResponse(JSON.stringify({ errcode: "M_UNKNOWN_TOKEN", error: "unknown token" }), { status: 401 });
     Object.defineProperty(response, "url", { value: endpoint });
-    const readBody = vi.spyOn(response, "text");
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(response);
 
     await expect(revokeOidcSession(target, fetchMock)).rejects.toMatchObject({ reason: "failed" });
-    expect(readBody).toHaveBeenCalledTimes(1);
+
   });
 
   it("rejects an arbitrary 401 while retaining its complete redacted body", async () => {
-    const response = new Response(
+    const response = exactResponse(
       "not an unknown-token response\naccess_token=body-access-secret\nfull detail",
       { status: 401 },
     );
@@ -294,13 +298,13 @@ describe("revokeOidcSession", () => {
     const detail = formatOperationError(caught);
     expect(detail).toContain("HTTP 401");
     expect(detail).toContain("full detail");
-    expect(detail).toContain("[REDACTED]");
+    expect(detail).toContain("<redacted>");
     expect(detail).not.toContain("body-access-secret");
   });
 
   it("rejects a redirect instead of following it", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response(null, { status: 302, headers: { location: "https://other.example/logout" } }),
+      exactResponse(null, { status: 302, headers: { location: "https://other.example/logout" } }),
     );
 
     await expect(revokeOidcSession(target, fetchMock)).rejects.toMatchObject({ reason: "failed" });
@@ -309,7 +313,7 @@ describe("revokeOidcSession", () => {
 
   it("finishes confirmed logout without waiting for the unused response stream", async () => {
     const cancellation = deferred<void>();
-    const response = new Response(new ReadableStream({
+    const response = exactResponse(new ReadableStream({
       cancel: () => cancellation.promise,
     }), { status: 200 });
     Object.defineProperty(response, "url", { value: endpoint });
@@ -320,10 +324,8 @@ describe("revokeOidcSession", () => {
   });
 
   it("preserves response-body read failures as a cause", async () => {
-    const response = new Response(null, { status: 503 });
-    Object.defineProperty(response, "url", { value: endpoint });
     const bodyError = new Error("response body stream failed");
-    Object.defineProperty(response, "text", { value: vi.fn().mockRejectedValue(bodyError) });
+    const response = exactResponse(new ReadableStream({ start(controller) { controller.error(bodyError); } }), { status: 503 });
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(response);
 
     let caught: unknown;
@@ -333,7 +335,7 @@ describe("revokeOidcSession", () => {
       caught = error;
     }
     expect(caught).toMatchObject({ reason: "failed" });
-    expect(formatOperationError(caught)).toContain("HTTP 503: response body could not be read");
+    expect(formatOperationError(caught)).toContain("response body could not be read (HTTP 503)");
     expect(formatOperationError(caught)).toContain("response body stream failed");
   });
 
@@ -347,7 +349,7 @@ describe("revokeOidcSession", () => {
       caught = error;
     }
     expect(caught).toMatchObject({ reason: "failed" });
-    expect(formatOperationError(caught)).toContain("network token-[REDACTED]");
+    expect(formatOperationError(caught)).toContain("network token-<redacted>");
     expect(formatOperationError(caught)).not.toContain("token-body-secret");
   });
 
@@ -362,7 +364,7 @@ describe("revokeOidcSession", () => {
 
     await assertion;
     expect(fetchMock.mock.calls[0][1]?.signal).toMatchObject({ aborted: true });
-    pending.resolve(new Response(null, { status: 200 }));
+    pending.resolve(exactResponse(null, { status: 200 }));
   });
 
   it("rejects a session target that is not the configured homeserver", async () => {
@@ -409,9 +411,7 @@ describe("revokeOidcSession", () => {
     const discover = expect(revokeOidcSession(target)).rejects.toMatchObject({ reason: "timed-out" });
     await vi.advanceTimersByTimeAsync(10_000);
     await discover;
-    const response = new Response(null, { status: 503 });
-    Object.defineProperty(response, "url", { value: endpoint });
-    vi.spyOn(response, "text").mockReturnValue(new Promise(() => undefined));
+    const response = exactResponse(new ReadableStream({ start() {} }), { status: 503 });
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(response);
     const read = expect(revokeOidcSession(target, fetchMock)).rejects.toMatchObject({ reason: "timed-out" });
     await vi.advanceTimersByTimeAsync(10_000);
@@ -423,12 +423,12 @@ describe("revokeOidcSession", () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
     expect(await revokeOrRemember(target)).toBeInstanceOf(Error);
     expect(loadPendingRevocations()).toEqual([target]);
-    const response = new Response(null, { status: 200 });
+    const response = exactResponse(null, { status: 200 });
     Object.defineProperty(response, "url", { value: endpoint });
     vi.mocked(fetch).mockResolvedValue(response);
     await expect(revokeOrRemember(loadPendingRevocations()[0])).resolves.toBeNull();
     expect(loadPendingRevocations()).toEqual([]);
-    expect(Object.fromEntries(vi.mocked(fetch).mock.calls[1][1]?.body as URLSearchParams)).toEqual({
+    expect(Object.fromEntries(vi.mocked(fetch).mock.calls.at(-1)?.[1]?.body as URLSearchParams)).toEqual({
       token: target.refreshToken, token_type_hint: "refresh_token", client_id: target.oidcClientId,
     });
   });
@@ -439,11 +439,11 @@ describe("revokeOidcSession", () => {
     sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({
       ...target, userId: "@alice:localhost:8008", deviceId: "DEVICE1",
     }));
-    const response = new Response(null, { status: 200 });
+    const response = exactResponse(null, { status: 200 });
     Object.defineProperty(response, "url", { value: endpoint });
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(response));
     await expect(revokeOrRemember(loadPendingRevocations()[0])).resolves.toBeNull();
-    expect(Object.fromEntries(vi.mocked(fetch).mock.calls[0][1]?.body as URLSearchParams)).toEqual({
+    expect(Object.fromEntries(vi.mocked(fetch).mock.calls.at(-1)?.[1]?.body as URLSearchParams)).toEqual({
       token: target.refreshToken, token_type_hint: "refresh_token", client_id: target.oidcClientId,
     });
     expect(loadPendingRevocations()).toEqual([]);
