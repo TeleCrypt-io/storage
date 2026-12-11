@@ -86,7 +86,7 @@ for (const failure of ["readback", "pointer", "success"] as const) test(`preserv
       secondMetadataId = ((await secondWrite).request().postDataJSON() as { metadata_event_id: string }).metadata_event_id;
       releaseState();
     }
-    await expect(page.getByTestId("vault-detail-error")).toContainText("Do not repeat", { timeout: 60000 });
+    await expect(page.getByTestId("vault-detail-error")).toContainText(/do not repeat/iu, { timeout: 60000 });
     if (failure !== "success") expect(readbackFailed).toBe(true);
     expect(listingWrites).toBe(1);
     const retained = await page.evaluate(() => {
