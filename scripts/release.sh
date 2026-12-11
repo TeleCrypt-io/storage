@@ -27,9 +27,7 @@ directory="$(pwd)/release/$tag"
 )
 mkdir -p "$directory"
 if [[ "$package" == cli ]]; then
-  license_backup="$(mktemp -d)"
-  cp cli/LICENSE cli/THIRD-PARTY-LICENSES.txt "$license_backup/"
-  trap 'cp "$license_backup/"* cli/; rm -rf -- "$license_backup"' EXIT
+  trap 'rm -f -- cli/LICENSE cli/THIRD-PARTY-LICENSES.txt' EXIT
   cp LICENSE cli/LICENSE
   (cd cli
    node scripts/generateThirdPartyLicenses.mjs package-lock.json node_modules THIRD-PARTY-LICENSES.txt
