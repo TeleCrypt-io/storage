@@ -43,7 +43,7 @@ case "$event_name" in
       tag_ref="refs/tags/$release_tag"
       test "$(git cat-file -t "$tag_ref")" = tag
       selected_sha="$(git rev-parse "$tag_ref^{commit}")"
-      source_ref="$release_tag"
+      source_ref="$selected_sha"
       source_kind=release
       metadata_source_ref="$release_tag"
     else

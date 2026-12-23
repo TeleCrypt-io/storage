@@ -1,82 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
-if [[ "$#" -ne 6 ]]; then
-  printf 'usage: publish-storage-release.sh ENVIRONMENT SOURCE_KIND RELEASE_TAG SOURCE_SHA SOURCE_REF SOURCE_CHECKOUT\n' >&2
+if [[ "$#" -ne 4 ]]; then
+  printf 'usage: publish-storage-release.sh ENVIRONMENT SOURCE_SHA SOURCE_REF PREPARED_DIRECTORY\n' >&2
   exit 2
 fi
-
 environment="$1"
-source_kind="$2"
-release_tag="$3"
-expected_sha="$4"
-source_ref="$5"
-source_checkout="$(cd -- "$6" && pwd -P)"
-
+source_sha="$2"
+source_ref="$3"
+dist="$(cd -- "$4" && pwd -P)"
+[[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
 case "$environment" in
-  stage)
-    bucket=telecrypt-storage-stage
-    server_name=stage.telecrypt.io
-    public_host=storage.stage.telecrypt.io
-    ;;
-  production)
-    bucket=telecrypt-storage-prod
-    server_name=telecrypt.io
-    public_host=storage.telecrypt.io
-    ;;
-  *) printf 'environment must be stage or production\n' >&2; exit 2;;
+  stage) bucket=telecrypt-storage-stage; public_host=storage.stage.telecrypt.io ;;
+  production) bucket=telecrypt-storage-prod; public_host=storage.telecrypt.io ;;
+  *) printf 'environment must be stage or production\n' >&2; exit 2 ;;
 esac
-
-[[ "$expected_sha" =~ ^[0-9a-f]{40}$ ]]
-source_sha="$(git -C "$source_checkout" rev-parse HEAD)"
-test "$source_sha" = "$expected_sha"
-case "$source_kind" in
-  branch)
-    test "$environment" = stage
-    test -z "$release_tag"
-    test "$source_ref" = stage
-    ;;
-  release)
-    case "$release_tag" in
-      storage-web-v*) test "$source_ref" = "$release_tag" ;;
-      *) printf 'release source requires a storage-web tag\n' >&2; exit 2;;
-    esac
-    ;;
-  *) printf 'source kind must be branch or release\n' >&2; exit 2;;
-esac
-
+: "${AWS_ACCESS_KEY_ID:?UpCloud access key is required}"
+: "${AWS_SECRET_ACCESS_KEY:?UpCloud secret key is required}"
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
-release_dir="$work/release"
-dist="$work/dist"
-
-mkdir -- "$dist"
-if [[ "$source_kind" == branch ]]; then
-  cp -a -- "$source_checkout/dist/." "$dist/"
-else
-  archive="$release_dir/storage-web-${release_tag#storage-web-v}.tar.gz"
-  mkdir -p "$release_dir"
-  gh release download "$release_tag" --repo TeleCrypt-io/storage \
-    --pattern "$(basename "$archive")" --dir "$release_dir"
-  gh attestation verify "$archive" --repo TeleCrypt-io/storage \
-    --signer-workflow TeleCrypt-io/storage/.github/workflows/release.yml \
-    --source-ref "refs/tags/$release_tag" --source-digest "$source_sha"
-  tar -xzf "$archive" -C "$dist"
-fi
-node "$source_checkout/scripts/render-deployment.mjs" "$dist" "$server_name"
-
-test "$(jq -er '.serverName' "$dist/config.json")" = "$server_name"
-for file in index.html config.json; do
-  if grep -Eq '__SERVER_NAME__|__TELECRYPT_' "$dist/$file"; then
-    printf 'deployment placeholder remains in %s\n' "$file" >&2
-    exit 1
-  fi
-done
-public_assets_origin="$(jq -er '.origin' "$source_checkout/public-assets.json")"
-grep -Fq "connect-src 'self' https:" "$dist/index.html"
-grep -Fq "$public_assets_origin" "$dist/index.html"
-grep -Fq 'Content-Security-Policy' "$dist/index.html"
-
 endpoint=https://1tuq0.upcloudobjects.com
 region=europe-2
 base="s3://$bucket"
@@ -148,4 +89,4 @@ for file in "${hashed_assets[@]}" "${other_files[@]}" index.html; do
 done
 
 printf 'Published %s from %s to %s (%s)\n' \
-  "${release_tag:-stage source}" "$source_sha" "$environment" "$public_url"
+  "$source_ref" "$source_sha" "$environment" "$public_url"

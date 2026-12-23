@@ -1,3 +1,4 @@
+import { isKeySafeReady } from "@telecrypt-io/storage";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useStorage } from "../context/StorageContext";
 import type { TeleCryptIOStorage } from "../lib/core";
@@ -65,13 +66,13 @@ export function RecoveryPanel({
     try {
       const status = await withSafeDeadline(accountSignal, (signal) => storage.keySafe.getStatus(signal));
       if (!isCurrent(storage, generation)) return;
-      if (status.state === "ready") {
+      if (isKeySafeReady(status)) {
         await withSafeDeadline(accountSignal, (signal) => storage.startSync(signal));
         if (!isCurrent(storage, generation)) return;
       }
       setSafeStatus(status);
       setError(null);
-      onReadinessChange(status.state === "ready");
+      onReadinessChange(isKeySafeReady(status));
     } catch (err) {
       if (!isCurrent(storage, generation)) return;
       setSafeStatus(null);

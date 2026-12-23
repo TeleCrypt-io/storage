@@ -369,12 +369,18 @@ export async function importIndexedDB(snapshot: CryptoSnapshot, signal?: AbortSi
 export function loadSnapshotFromDisk(path: string, heldLock?: ProfileLock): CryptoSnapshot | null {
   const buf = readPrivateFile(path, heldLock);
   if (!buf) return null;
-  if (buf.length === 0) return null;
+  if (buf.length === 0) throw new Error("crypto snapshot is empty; preserve it and restore from a known good snapshot");
   let snapshot: CryptoSnapshot;
   try {
     snapshot = v8.deserialize(buf) as CryptoSnapshot;
   } catch (error) {
-    throw new Error("crypto snapshot is unreadable; remove it and retry", { cause: error });
+    throw new Error("crypto snapshot is unreadable; preserve it and restore from a known good snapshot", { cause: error });
+  }
+  if (!snapshot || !Array.isArray(snapshot.dbs) || snapshot.dbs.some((db) =>
+    !db || typeof db.name !== "string" || !Number.isInteger(db.version) || db.version < 1 ||
+    !Array.isArray(db.stores) || !db.records || typeof db.records !== "object" ||
+    db.stores.some((store) => !store || typeof store.name !== "string" || !Array.isArray(store.indexes) || !Array.isArray(db.records[store.name])))) {
+    throw new Error("crypto snapshot is corrupt; preserve it and restore from a known good snapshot");
   }
   return snapshot;
 }

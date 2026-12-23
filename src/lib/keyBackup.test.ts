@@ -21,6 +21,7 @@ function deferred<T>() {
 afterEach(() => {
   for (const storage of clients.splice(0)) stopBackupTracking(storage);
   sessionStorage.clear();
+  localStorage.clear();
 });
 
 describe("browser write and logout backup settlement", () => {
@@ -51,6 +52,7 @@ describe("browser write and logout backup settlement", () => {
       operation: "file upload key backup", completedIds: ["$file"],
     });
     stopBackupTracking(storage);
+    sessionStorage.clear(); // Simulate closing the original tab.
     const reloaded = fixture();
     startBackupTracking(reloaded.storage);
     const leaving = new Event("beforeunload", { cancelable: true });
@@ -61,7 +63,7 @@ describe("browser write and logout backup settlement", () => {
     await settleKeyBackupBeforeLogout(reloaded.storage);
     expect(operation).toHaveBeenCalledTimes(1);
     expect(reloaded.waitForKeyBackup).toHaveBeenCalledTimes(2);
-    expect(sessionStorage.length).toBe(0);
+    expect(localStorage.length).toBe(0);
   });
 
   it("waits for an in-flight write and prevents another write during logout", async () => {
@@ -88,7 +90,7 @@ describe("browser write and logout backup settlement", () => {
     waitForKeyBackup.mockResolvedValueOnce("deleted");
     await settleKeyBackupBeforeLogout(storage);
     expect(waitForKeyBackup).toHaveBeenCalledTimes(2);
-    expect(sessionStorage.length).toBe(0);
+    expect(localStorage.length).toBe(0);
   });
 
   it("settles backup targets from a committed upload error and preserves the mutation error", async () => {
@@ -105,7 +107,7 @@ describe("browser write and logout backup settlement", () => {
 
     expect(waitForKeyBackup).toHaveBeenCalledWith("!vault", "$file");
     expect(upload).toHaveBeenCalledTimes(1);
-    expect(sessionStorage.length).toBe(0);
+    expect(localStorage.length).toBe(0);
   });
 
   it("retains partial-write backup targets across reload and retries without repeating upload", async () => {
@@ -123,16 +125,17 @@ describe("browser write and logout backup settlement", () => {
       completedIds: ["mxc://example.test/media", "$file"],
       backupTargets: [{ treeId: "!vault", fileId: "$file" }],
     });
-    expect(sessionStorage.length).toBe(1);
+    expect(localStorage.length).toBe(1);
 
     stopBackupTracking(storage);
+    sessionStorage.clear(); // Simulate closing the original tab.
     const reloaded = fixture();
     startBackupTracking(reloaded.storage);
     await settleKeyBackupBeforeLogout(reloaded.storage);
 
     expect(reloaded.waitForKeyBackup).toHaveBeenCalledWith("!vault", "$file");
     expect(upload).toHaveBeenCalledTimes(1);
-    expect(sessionStorage.length).toBe(0);
+    expect(localStorage.length).toBe(0);
   });
 
   it("retains a partial rename across reload and accepts confirmed deletion on logout retry", async () => {
@@ -146,6 +149,7 @@ describe("browser write and logout backup settlement", () => {
       operation: "rename file", backupTargets: [{ treeId: "!vault", fileId: "$file", metadataEventId: "$metadata" }],
     });
     stopBackupTracking(storage);
+    sessionStorage.clear(); // Simulate closing the original tab.
     const reloaded = fixture();
     reloaded.waitForKeyBackup.mockRejectedValueOnce(new Error("still unavailable"));
     await expect(settleKeyBackupBeforeLogout(reloaded.storage)).rejects.toThrow("Keep this tab open");
@@ -154,7 +158,7 @@ describe("browser write and logout backup settlement", () => {
     expect(reloaded.waitForKeyBackup).toHaveBeenCalledWith("!vault", "$file", { metadataEventId: "$metadata" });
     expect(rename).toHaveBeenCalledTimes(1);
     expect(reloaded.waitForKeyBackup).toHaveBeenCalledTimes(2);
-    expect(sessionStorage.length).toBe(0);
+    expect(localStorage.length).toBe(0);
   });
 
   it("retains the exact target from a successful rename across a failed backup and reload", async () => {
@@ -166,6 +170,7 @@ describe("browser write and logout backup settlement", () => {
       backupTargets: [target],
     });
     stopBackupTracking(storage);
+    sessionStorage.clear(); // Simulate closing the original tab.
     const reloaded = fixture();
     await settleKeyBackupBeforeLogout(reloaded.storage);
     expect(reloaded.waitForKeyBackup).toHaveBeenCalledWith("!vault", "$file", { metadataEventId: "$first-name" });
@@ -180,4 +185,16 @@ describe("browser write and logout backup settlement", () => {
     await settleKeyBackupBeforeLogout(other.storage);
     expect(other.waitForKeyBackup).not.toHaveBeenCalled();
   });
+});
+
+it("recovers a committed upload receipt after tab closure before backup-target persistence", async () => {
+  const { savePendingUpload, loadPendingUploads } = await import("./pendingUploads");
+  const account = { homeserver: "https://matrix.example.test", userId: "@alice:example.test" };
+  const receipt = { treeId: "!vault", mediaId: "mxc://example.test/accepted", fileId: "$attachment", metadataEventId: "$attachment", listingEventId: "$listing" };
+  savePendingUpload(account, receipt);
+  sessionStorage.clear();
+  const reloaded = fixture();
+  await settleKeyBackupBeforeLogout(reloaded.storage);
+  expect(reloaded.waitForKeyBackup).toHaveBeenCalledWith(receipt.treeId, receipt.fileId, { metadataEventId: receipt.fileId });
+  expect(loadPendingUploads(account)).toEqual([]);
 });

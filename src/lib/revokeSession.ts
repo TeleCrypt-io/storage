@@ -1,3 +1,4 @@
+import { rememberLocalCleanup, finishLocalCleanup } from "./localCleanup";
 import { getRuntimeSettings } from "./buildConfig";
 import { discoverOidcIssuer, requestServerLogout } from "./core";
 import type { PendingRevocation } from "./session";
@@ -53,6 +54,9 @@ export async function revokeOrRemember(
         };
       }
     }
+    const localTarget = loadSession();
+    const cleanupTarget = localTarget?.accessToken === target.accessToken ? localTarget : undefined;
+    if (cleanupTarget) rememberLocalCleanup(cleanupTarget);
     await revokeOidcSession(target, undefined, signal, async (refreshed) => {
       const previous = target;
       target = refreshed;
@@ -86,6 +90,10 @@ export async function revokeOrRemember(
     }
     clearPendingRevocation(target);
     clearPendingRevocation(requestedTarget);
+    if (cleanupTarget) {
+      try { await finishLocalCleanup(cleanupTarget); }
+      catch (error) { return failure("Session revoked; local encryption key cleanup is pending. Close other sessions using this device and retry.", [error]); }
+    }
     return null;
   } catch (error) {
     let recorded = false;

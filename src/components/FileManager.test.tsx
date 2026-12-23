@@ -714,7 +714,7 @@ describe("FileManager refresh identity", () => {
     const vault = { id: "!vault:localhost", name: "Vault" };
     vi.mocked(core.listVaults).mockResolvedValue([vault]);
     vi.mocked(core.getVaultDetails).mockResolvedValue({ ...vault, createdAt: null, memberCount: 1 });
-    const upload = deferred<core.FileInfo>();
+    const upload = deferred<core.UploadResult>();
     vi.mocked(core.uploadFile).mockReturnValueOnce(upload.promise);
     useStorageMock.mockReturnValue({ storage, session, accountSignal: accountSignal.signal } as never);
     const user = userEvent.setup();

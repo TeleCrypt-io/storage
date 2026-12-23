@@ -467,3 +467,29 @@ describe("revokeOidcSession", () => {
   });
 
 });
+
+it("records local cleanup before revocation and retains only that obligation when deletion is blocked", async () => {
+  const session = { ...target, userId: "@alice:localhost:8008", deviceId: "DEVICE1" };
+  sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
+  vi.stubGlobal("fetch", vi.fn(async () => {
+    const record = JSON.stringify(localStorage);
+    expect(record).toContain("DEVICE1");
+    expect(record).not.toContain(target.accessToken);
+    expect(record).not.toContain(target.refreshToken);
+    return exactResponse(null, { status: 200 });
+  }));
+  const request = {} as IDBOpenDBRequest;
+  const remove = vi.spyOn(indexedDB, "deleteDatabase").mockImplementationOnce(() => {
+    queueMicrotask(() => request.onblocked?.(new Event("blocked") as IDBVersionChangeEvent));
+    return request;
+  });
+  const error = await revokeOrRemember(session);
+  expect(error?.message).toContain("local encryption key cleanup is pending");
+  expect(loadSession()).toBeNull();
+  expect(loadPendingRevocations()).toEqual([]);
+  expect(localStorage.length).toBe(1);
+  remove.mockRestore();
+  const { resumeLocalCleanup } = await import("./localCleanup");
+  await resumeLocalCleanup();
+  expect(localStorage.length).toBe(0);
+});

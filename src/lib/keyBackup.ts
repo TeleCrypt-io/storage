@@ -1,6 +1,7 @@
-import { backedUpMutation, StorageError, type TeleCryptIOStorage } from "@telecrypt-io/storage";
+import { clearPendingUpload, loadPendingUploads } from "./pendingUploads";
+import { backedUpMutation, settleBackupTargets, backupTargetKey, type BackupTarget, StorageError, type TeleCryptIOStorage } from "@telecrypt-io/storage";
 
-interface Target { treeId: string; fileId?: string; metadataEventId?: string }
+type Target = BackupTarget;
 interface PendingBackup {
   key: string;
   targets: Map<string, Target>;
@@ -9,7 +10,7 @@ interface PendingBackup {
   beforeUnload: (event: BeforeUnloadEvent) => void;
 }
 const pending = new WeakMap<TeleCryptIOStorage, PendingBackup>();
-const targetKey = (target: Target) => JSON.stringify([target.treeId, target.fileId, target.metadataEventId]);
+const targetKey = backupTargetKey;
 
 function state(storage: TeleCryptIOStorage): PendingBackup {
   const existing = pending.get(storage);
@@ -18,9 +19,14 @@ function state(storage: TeleCryptIOStorage): PendingBackup {
   const key = `telecrypt-io-ui:pending-key-backups:${JSON.stringify([
     client.getHomeserverUrl(), client.getUserId(), client.getDeviceId(),
   ])}`;
-  const targets: Target[] = JSON.parse(sessionStorage.getItem(key) ?? "[]");
+  const targets: Target[] = JSON.parse(localStorage.getItem(key) ?? sessionStorage.getItem(key) ?? "[]");
+  const recovered = new Map(targets.map((target) => [targetKey(target), target]));
+  for (const receipt of loadPendingUploads({ homeserver: client.getHomeserverUrl(), userId: client.getUserId()! })) if (receipt.fileId) {
+    const target = { ...receipt, metadataEventId: receipt.metadataEventId ?? receipt.fileId };
+    recovered.set(targetKey(target), { ...recovered.get(targetKey(target)), ...target });
+  }
   const value: PendingBackup = {
-    key, targets: new Map(targets.map((target) => [targetKey(target), target])),
+    key, targets: recovered,
     writes: new Set(), closing: false,
     beforeUnload(event) {
       if (value.targets.size || value.writes.size) {
@@ -39,19 +45,25 @@ export function startBackupTracking(storage: TeleCryptIOStorage): void {
 }
 
 function persist(value: PendingBackup) {
-  if (value.targets.size) sessionStorage.setItem(value.key, JSON.stringify([...value.targets.values()]));
-  else sessionStorage.removeItem(value.key);
+  if (value.targets.size) localStorage.setItem(value.key, JSON.stringify([...value.targets.values()]));
+  else localStorage.removeItem(value.key);
+  sessionStorage.removeItem(value.key);
 }
 
-async function settle(storage: TeleCryptIOStorage, value: PendingBackup, target: Target) {
-  const result = target.metadataEventId
-    ? await storage.waitForKeyBackup(target.treeId, target.fileId, { metadataEventId: target.metadataEventId })
-    : await storage.waitForKeyBackup(target.treeId, target.fileId);
-  if (result !== "backed_up" && result !== "deleted") {
-    throw new StorageError("key backup target has not settled");
+function persistTargets(storage: TeleCryptIOStorage, value: PendingBackup, targets: readonly Target[], settled?: boolean) {
+  for (const target of targets) {
+    const key = targetKey(target);
+    if (!settled) value.targets.set(key, target);
+    else value.targets.delete(key);
   }
-  if (value.targets.get(targetKey(target)) === target) value.targets.delete(targetKey(target));
   persist(value);
+  if (settled) {
+    const client = storage.getClient();
+    const account = { homeserver: client.getHomeserverUrl(), userId: client.getUserId()! };
+    for (const target of targets) if (target.mediaId && target.listingEventId) {
+      clearPendingUpload(account, { treeId: target.treeId, mediaId: target.mediaId, fileId: target.fileId });
+    }
+  }
 }
 
 /** Keep the committed result separate from backup failure; never repeat the write. */
@@ -65,14 +77,7 @@ export function backedUp<Args extends unknown[], Result extends { id: string; ba
     if (value.closing) return Promise.reject(new StorageError("Logout is finishing pending changes"));
     const write = backedUpMutation(storage, () => operation(storage, ...args), label, {
       fileTreeId: fileTree?.(args),
-      persist(targets, settled) {
-        for (const target of targets) {
-          const key = targetKey(target);
-          if (!settled) value.targets.set(key, target);
-          else if (value.targets.get(key) === target) value.targets.delete(key);
-        }
-        persist(value);
-      },
+      persist: (targets, settled) => persistTargets(storage, value, targets, settled),
     });
     value.writes.add(write);
     void write.finally(() => value.writes.delete(write)).catch(() => undefined);
@@ -89,7 +94,7 @@ export async function settleKeyBackupBeforeLogout(storage: TeleCryptIOStorage): 
     // A restored browser session can expose Log out before its first room
     // sync has populated the local store needed by backup verification.
     if (value.targets.size) await storage.startSync();
-    for (const target of value.targets.values()) await settle(storage, value, target);
+    await settleBackupTargets(storage, [...value.targets.values()], (targets, settled) => persistTargets(storage, value, targets, settled));
   } catch (cause) {
     value.closing = false;
     throw new StorageError(
@@ -112,3 +117,6 @@ export function stopBackupTracking(storage: TeleCryptIOStorage): void {
   if (value) window.removeEventListener("beforeunload", value.beforeUnload);
   pending.delete(storage);
 }
+
+/** Release the write barrier when logout/replacement preflight is cancelled. */
+export function resumeBackupTracking(storage: TeleCryptIOStorage): void { state(storage).closing = false; }

@@ -30,19 +30,6 @@ function profileDir(): string {
   return dir;
 }
 
-function unusedPid(): number {
-  let pid = 2 ** 30;
-  for (;;) {
-    try {
-      process.kill(pid, 0);
-      pid += 1;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ESRCH") return pid;
-      throw error;
-    }
-  }
-}
-
 function session() {
   return {
     homeserver: "https://backend.telecrypt.io",
@@ -155,7 +142,7 @@ describe("secret-bearing CLI profile state", () => {
       failure = error;
     }
 
-    expect(failure).toHaveProperty("message", "crypto snapshot is unreadable; remove it and retry");
+    expect(failure).toHaveProperty("message", "crypto snapshot is unreadable; preserve it and restore from a known good snapshot");
     expect(failure).toHaveProperty("cause");
   });
 
@@ -224,14 +211,8 @@ describe("secret-bearing CLI profile state", () => {
     second.release();
   });
 
-  it("recovers a stale PID lock but fences a live process", async () => {
+  it("fences a live process and releases the OS lock on process death", async () => {
     const dir = profileDir();
-    const stalePid = unusedPid();
-    const lockPath = path.join(dir, ".profile.lock");
-    fs.writeFileSync(lockPath, JSON.stringify({ pid: stalePid, token: "stale" }), { mode: 0o600 });
-    const recovered = acquireProfileLock(dir);
-    recovered.release();
-
     const moduleUrl = pathToFileURL(path.resolve("src/profile.ts")).href;
     const child = spawn(
       process.execPath,
@@ -279,30 +260,14 @@ describe("secret-bearing CLI profile state", () => {
     }
   });
 
-  it("can retry lock release after a filesystem failure", () => {
+  it("releases idempotently without leaving a lock file in the empty profile", () => {
     const dir = profileDir();
     const lock = acquireProfileLock(dir);
-    const originalRemove = fs.rmSync;
-    let failOnce = true;
-    const remove = vi.spyOn(fs, "rmSync").mockImplementation(((target, options) => {
-      if (failOnce && String(target).endsWith(".release")) {
-        failOnce = false;
-        throw new Error("simulated lock cleanup failure");
-      }
-      return originalRemove(target, options);
-    }) as typeof fs.rmSync);
-    try {
-      expect(() => lock.release()).toThrow("simulated lock cleanup failure");
-      expect(fs.readdirSync(dir).some((entry) => entry.endsWith(".release"))).toBe(true);
-      lock.release();
-      expect(fs.readdirSync(dir).some((entry) => entry.endsWith(".release"))).toBe(false);
-    } finally {
-      remove.mockRestore();
-    }
+    expect(fs.readdirSync(dir)).toEqual([]);
+    lock.release(); lock.release();
+    acquireProfileLock(dir).release();
+    expect(fs.readdirSync(dir)).toEqual([]);
   });
-
-
-
 
   it("keeps the previous private file when atomic replacement fails", () => {
     const dir = profileDir();
@@ -370,4 +335,23 @@ describe("secret-bearing CLI profile state", () => {
     );
   });
 
+});
+
+it.each([Buffer.alloc(0), Buffer.from([0xff])])("preserves damaged existing snapshot bytes", (damaged) => {
+  const dir = profileDir();
+  const target = cryptoSnapshotPath(dir);
+  fs.writeFileSync(target, damaged, { mode: 0o600 });
+  expect(() => loadSnapshotFromDisk(target)).toThrow();
+  expect(fs.readFileSync(target)).toEqual(damaged);
+});
+
+it("distinguishes a missing first-use snapshot from an existing snapshot without records", async () => {
+  const dir = profileDir();
+  const target = cryptoSnapshotPath(dir);
+  expect(loadSnapshotFromDisk(target)).toBeNull();
+  const { serialize } = await import("node:v8");
+  const damaged = serialize({ dbs: [{ name: "telecrypt-io-storage::device", version: 1, stores: [{ name: "keys", indexes: [] }] }] });
+  fs.writeFileSync(target, damaged, { mode: 0o600 });
+  expect(() => loadSnapshotFromDisk(target)).toThrow("corrupt");
+  expect(fs.readFileSync(target)).toEqual(damaged);
 });

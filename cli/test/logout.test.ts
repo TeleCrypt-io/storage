@@ -574,16 +574,28 @@ describe("server logout", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it.each(["restore-required", "confirmation-required"])("can log out while the Safe is %s and removes saved media receipts", async (state) => {
+  it("retains unresolved media receipts and refuses logout before revocation", async () => {
     const dir = fixtureDirectory("telecrypt-logout-safe");
     writeSession(session, dir);
-    fs.writeFileSync(uploadReceiptsPath(dir), JSON.stringify([{ treeId: "!vault:telecrypt.io", mediaId: "mxc://telecrypt.io/media" }]));
-    backup.state = state;
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(exactResponse(LOGOUT_URL, null, { status: 200 })));
-    await expect(logoutProfile(dir)).resolves.toEqual({ hadSession: true, serverLogout: "revoked" });
-    expect(backup.wait).not.toHaveBeenCalled();
-    expect(fs.existsSync(uploadReceiptsPath(dir))).toBe(false);
-    expect(fs.existsSync(sessionPath(dir))).toBe(false);
+    fs.writeFileSync(uploadReceiptsPath(dir), JSON.stringify([{ treeId: "!vault:telecrypt.io", mediaId: "mxc://telecrypt.io/media" }]), { mode: 0o600 });
+    backup.state = "restore-required";
+    const fetch = vi.fn(); vi.stubGlobal("fetch", fetch);
+    await expect(logoutProfile(dir)).rejects.toThrow("Upload receipts remain");
+    expect(fetch).not.toHaveBeenCalled();
+    expect(fs.existsSync(uploadReceiptsPath(dir))).toBe(true);
+    expect(fs.existsSync(sessionPath(dir))).toBe(true);
+  });
+
+  it("requires saving or deliberate abandonment of an unconfirmed Recovery Key", async () => {
+    const dir = fixtureDirectory("telecrypt-logout-unconfirmed");
+    writeSession(session, dir); backup.state = "confirmation-required";
+    const fetch = vi.fn().mockResolvedValue(exactResponse(LOGOUT_URL, null, { status: 200 }));
+    vi.stubGlobal("fetch", fetch);
+    await expect(logoutProfile(dir)).rejects.toThrow("--abandon-unconfirmed-recovery-key");
+    expect(fetch).not.toHaveBeenCalled();
+    expect(fs.existsSync(sessionPath(dir))).toBe(true);
+    await expect(logoutProfile(dir, undefined, { abandonUnconfirmedRecoveryKey: true })).resolves.toMatchObject({ serverLogout: "revoked" });
+    expect(fs.readdirSync(dir)).toEqual([]);
   });
 
   it("revokes and clears a token-bearing pending login state", async () => {
@@ -606,4 +618,32 @@ describe("server logout", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fs.existsSync(pendingSessionPath(dir))).toBe(false);
   });
+});
+
+it("revokes credentials persisted by shutdown rather than the pre-settlement snapshot", async () => {
+  const dir = fixtureDirectory("telecrypt-logout-rotation");
+  writeSession({ ...session, oidcRevocationEndpoint: REVOCATION_URL }, dir);
+  backup.close.mockImplementationOnce(async () => {
+    // The production shutdown holds the profile lock while persisting refresh.
+    const { writeSessionUnlocked } = await import("../src/profile.js");
+    writeSessionUnlocked({ ...session, oidcRevocationEndpoint: REVOCATION_URL, accessToken: "rotated-access", refreshToken: "rotated-refresh" }, dir);
+  });
+  const fetch = vi.fn().mockResolvedValue(exactResponse(REVOCATION_URL, null, { status: 200 }));
+  vi.stubGlobal("fetch", fetch);
+  await logoutProfile(dir);
+  expect(fetch.mock.calls.map(([, opts]) => opts.body.get("token"))).toEqual(["rotated-access", "rotated-refresh"]);
+  expect(fs.readdirSync(dir)).toEqual([]);
+});
+it.each(["access_token", "refresh_token"])("attempts both revocations and retains retry credentials when %s fails", async (failedHint) => {
+  const dir = fixtureDirectory("telecrypt-logout-partial-revoke");
+  const current = { ...session, oidcRevocationEndpoint: REVOCATION_URL };
+  writeSession(current, dir);
+  const fetch = vi.fn(async (_url, opts) => exactResponse(REVOCATION_URL, null, { status: opts.body.get("token_type_hint") === failedHint ? 503 : 200 }));
+  vi.stubGlobal("fetch", fetch);
+  await expect(logoutProfile(dir)).rejects.toThrow();
+  expect(fetch.mock.calls).toHaveLength(2);
+  expect(fs.existsSync(sessionPath(dir))).toBe(true);
+  fetch.mockImplementation(async () => exactResponse(REVOCATION_URL, null, { status: 200 }));
+  await logoutProfile(dir);
+  expect(fs.readdirSync(dir)).toEqual([]);
 });

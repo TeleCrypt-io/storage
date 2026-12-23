@@ -265,3 +265,12 @@ it("opens the browser by default and respects --no-browser", async () => {
   await main([...args, "--no-browser"]);
   expect(mocks.loginAndInitialize.mock.calls[1][2].openBrowser).toBe(false);
 });
+
+it("retains a committed mutation ID when only close fails", async () => {
+  mocks.createVault.mockResolvedValue({ id: "!committed:example.test", name: "name" });
+  mocks.waitForKeyBackup.mockResolvedValue("backed_up");
+  mocks.close.mockRejectedValue(new Error("snapshot unavailable"));
+  await main(["node", "telecrypt-io", "storage", "vault", "create", "name", "--json"]);
+  expect(process.exitCode).toBe(1);
+  expect(JSON.parse(stderr)).toMatchObject({ code: "MUTATION_PARTIAL", completedIds: ["!committed:example.test"] });
+});

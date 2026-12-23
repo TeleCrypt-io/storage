@@ -54,8 +54,14 @@ grep -Fx 'metadata_source_ref=stage' <<<"$manual_stage" >/dev/null
 manual_production="$(selector workflow_dispatch refs/heads/main main production storage-web-v1.2.3)"
 grep -Fx "source_sha=$release_sha" <<<"$manual_production" >/dev/null
 grep -Fx 'source_kind=release' <<<"$manual_production" >/dev/null
-grep -Fx 'source_ref=storage-web-v1.2.3' <<<"$manual_production" >/dev/null
+grep -Fx "source_ref=$release_sha" <<<"$manual_production" >/dev/null
 grep -Fx 'metadata_source_ref=storage-web-v1.2.3' <<<"$manual_production" >/dev/null
+# Moving a selected tag cannot change the selected checkout or its toolchain inputs.
+git -C "$selection_repo" tag -fa storage-web-v1.2.3 "$stage_sha" -m moved >/dev/null
+selected_ref="$(sed -n 's/^source_ref=//p' <<<"$manual_production")"
+git -C "$selection_repo" checkout --quiet --detach "$selected_ref"
+test "$(git -C "$selection_repo" rev-parse HEAD)" = "$release_sha"
+test "$(tail -n 1 "$selection_repo/source")" = stage
 assert_failure selector workflow_dispatch refs/heads/main main production ''
 assert_failure selector workflow_dispatch refs/heads/stage main stage ''
 
@@ -213,11 +219,14 @@ export FAKE_UPLOAD_LOG="$work/uploads.log"
 export FAKE_CURL_LOG="$work/curl.log"
 export FAKE_GH_LOG="$work/gh.log"
 export GITHUB_REPOSITORY=TeleCrypt-io/storage
+export AWS_ACCESS_KEY_ID=test-access
+export AWS_SECRET_ACCESS_KEY=test-secret
 
 publish_env=()
 publish_release() {
-  env "${publish_env[@]}" bash "$root/scripts/publish-storage-release.sh" \
-    stage release "$release_tag" "$source_sha" "$release_tag" "$fixture"
+  env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY "${publish_env[@]}" bash "$root/scripts/prepare-storage-release.sh" \
+    stage release "$release_tag" "$source_sha" "$release_tag" "$fixture" "$work/prepared-release" || return
+  env "${publish_env[@]}" bash "$root/scripts/publish-storage-release.sh" stage "$source_sha" "$release_tag" "$work/prepared-release"
 }
 
 branch_fixture="$work/branch-source"
@@ -228,8 +237,9 @@ mkdir -p "$branch_fixture/dist"
 cp -a "$archive_tree/." "$branch_fixture/dist/"
 
 publish_branch() {
-  env "${publish_env[@]}" bash "$root/scripts/publish-storage-release.sh" \
-    stage branch '' "$source_sha" stage "$branch_fixture"
+  env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY "${publish_env[@]}" bash "$root/scripts/prepare-storage-release.sh" \
+    stage branch '' "$source_sha" stage "$branch_fixture" "$work/prepared-branch" || return
+  env "${publish_env[@]}" bash "$root/scripts/publish-storage-release.sh" stage "$source_sha" stage "$work/prepared-branch"
 }
 
 publish_env=(FAKE_ATTESTATION_FAIL=1)
@@ -288,8 +298,9 @@ jq -e --arg sha "$source_sha" \
 : >"$FAKE_UPLOAD_LOG"
 : >"$FAKE_CURL_LOG"
 env FAKE_RELEASE_TAG="$release_tag" FAKE_RELEASE_SHA="$source_sha" FAKE_ARCHIVE="$archive" \
-  bash "$root/scripts/publish-storage-release.sh" \
-    production release "$release_tag" "$source_sha" "$release_tag" "$fixture"
+  bash "$root/scripts/prepare-storage-release.sh" \
+    production release "$release_tag" "$source_sha" "$release_tag" "$fixture" "$work/prepared-production"
+bash "$root/scripts/publish-storage-release.sh" production "$source_sha" "$release_tag" "$work/prepared-production"
 test "$(tail -n 1 "$FAKE_UPLOAD_LOG")" = index.html
 test "$(head -n 1 "$FAKE_CURL_LOG")" = https://storage.telecrypt.io/assets/app-ABCDEF0123456789.js
 test "$(jq -r '.serverName' "$object_root/telecrypt-storage-prod/config.json")" = telecrypt.io

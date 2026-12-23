@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import * as path from "node:path";
 import { createInterface } from "node:readline/promises";
-import { StorageError } from "@telecrypt-io/storage/core";
+import { isKeySafeReady, StorageError } from "@telecrypt-io/storage/core";
 import { runWithAbortRace } from "./cancellation.js";
 import type { OpenedStorage } from "./storage.js";
 
@@ -22,7 +22,7 @@ export async function getKeySafeStatus(
 
 export async function requireReadyKeySafe(opened: OpenedStorage): Promise<void> {
   const status = await getKeySafeStatus(opened);
-  if (status.state === "ready") return;
+  if (isKeySafeReady(status)) return;
 
   const instruction = status.state === "setup-required"
     ? "run `telecrypt-io storage key-safe setup`"

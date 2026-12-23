@@ -201,7 +201,7 @@ TELECRYPT_IO_STORAGE_HOME=$A2 telecrypt-io storage file download "$VAULT_ID" '$.
 
 ## Headless account registration
 
-`telecrypt-io register --homeserver https://backend.telecrypt.io --server-name telecrypt.io --credentials-file ./account.json`
+`telecrypt-io register --homeserver https://backend.telecrypt.io --server-name telecrypt.io --email you@example.com --credentials-file ./account.json`
 
 Creates a service-wide TeleCrypt account directly through MAS public registration and OAuth,
 without a browser or administrative credentials. `--username <localpart>` optionally selects a
@@ -214,7 +214,25 @@ Cancelled uploads with only an acknowledged media URI can be discarded with
 `telecrypt-io storage file cleanup-upload <treeId> <mediaId>`; include the attachment event ID
 when one was acknowledged. Cleanup uses the uploader's ordinary Matrix credential.
 
-Registration accepts `--email <address>`. When MAS asks to verify it, enter the emailed code at
+TeleCrypt registration requires `--email <address>` and verification of that address. Enter the emailed code at
 its prompt, provide `--email-code <code>`, or use `--email-code -` to read the code from stdin.
-Email-optional servers continue to work without these options. MAS owns verification and rejects
+For unattended use, supply the verification code explicitly; registration is not complete until MAS accepts it. MAS owns verification and rejects
 invalid codes; the CLI does not create an alternate registration or email service.
+
+Logout protects an unconfirmed newly generated Recovery Key. Save it with `storage key-safe setup
+--output <new-private-file>` and explicitly run `storage key-safe confirm-saved` first. The deliberate
+`storage logout --abandon-unconfirmed-recovery-key` action permanently abandons access to the created
+Safe if the key was never preserved. It does not bypass unsettled backups or incomplete uploads.
+
+Exact unsettled backup targets and upload receipts persist in the private profile across commands.
+`storage key-safe setup` retries those targets without repeating mutations. `storage file pending-uploads`
+lists receipts under the profile lock. Incomplete uploads must be reconciled or explicitly cleaned up
+before logout. Successful committed-upload backup settlement releases its receipt; cleanup releases an
+incomplete receipt only after success. JSON upload errors include `outcome` and `uploadReceipt` with
+named media, attachment, metadata and listing identifiers. A published-but-unobserved upload needs a
+refresh/backup retry, not another upload. A cleanup failure after an acknowledged mutation retains its
+committed identifiers in the error. Recovery Keys go to one deliberate output channel or a private file.
+
+The Linux `flock` utility must be installed. The CLI locks an open profile directory descriptor for
+the command lifetime; lock acquisition times out with a busy error, and process exit releases the lock.
+Profile writes flush the file and, where supported, its parent directory after atomic replacement.

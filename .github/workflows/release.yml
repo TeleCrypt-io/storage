@@ -16,17 +16,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
+  prepare:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-      artifact-metadata: write
     env:
       RELEASE_TAG: ${{ github.ref_name }}
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -54,9 +48,33 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           bash scripts/release.sh prepare "$RELEASE_TAG"
 
+      - uses: actions/upload-artifact@v6
+        with:
+          name: prepared-release
+          path: release/${{ env.RELEASE_TAG }}/
+          if-no-files-found: error
+
+  publish:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: prepared-release
+          path: release/${{ env.RELEASE_TAG }}/
       - uses: actions/attest@v4
         with:
           subject-path: release/${{ env.RELEASE_TAG }}/*
 
       - name: Publish the GitHub release
-        run: gh release create "$RELEASE_TAG" release/"$RELEASE_TAG"/* --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$RELEASE_TAG" release/"$RELEASE_TAG"/* --repo "${{ github.repository }}" --verify-tag --generate-notes

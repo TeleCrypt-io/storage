@@ -1,5 +1,5 @@
 import type { Command } from "commander";
-import { MutationPartialError, sanitizeDiagnosticText } from "@telecrypt-io/storage/core";
+import { MutationPartialError, UploadPartialError, sanitizeDiagnosticText } from "@telecrypt-io/storage/core";
 import { cancellationExitCode, commandSignal } from "./cancellation.js";
 
 
@@ -74,9 +74,10 @@ export function safeErrorMessage(error: unknown): string {
 }
 
 function uploadCleanupCommand(error: MutationPartialError): string | undefined {
+  if (error instanceof UploadPartialError && error.outcome !== "incomplete") return undefined;
   const treeId = error.treeId;
   if (error.operation !== "file upload" || !treeId || !error.completedIds[0]?.startsWith("mxc://")) return undefined;
-  const args = [treeId, ...error.completedIds].map((arg) => `'${arg.replaceAll("'", "'\\''")}'`);
+  const args = [treeId, ...error.completedIds.slice(0, 2)].map((arg) => `'${arg.replaceAll("'", "'\\''")}'`);
   return `telecrypt-io storage file cleanup-upload ${args.join(" ")}`;
 }
 
@@ -120,6 +121,7 @@ export async function runAction(
     const partial = mutation
       ? {
           code: mutation.code,
+          ...(mutation instanceof UploadPartialError ? { outcome: mutation.outcome, backupState: mutation.backupState, uploadReceipt: mutation.uploadReceipt } : {}),
           completedIds: mutation.completedIds,
           ...(mutation.treeId ? { treeId: mutation.treeId } : {}),
           ...(mutation.backupTargets.length > 0 ? { backupTargets: mutation.backupTargets } : {}),

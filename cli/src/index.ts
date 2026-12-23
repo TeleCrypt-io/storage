@@ -23,6 +23,7 @@ import { StorageError, type KeySafeStatus } from "@telecrypt-io/storage/core";
 import * as core from "@telecrypt-io/storage/core";
 import { loginAndInitialize } from "./loginTransaction.js";
 import { pendingUploads, uploadReceiptWriter, clearUploadReceipt } from "./uploadReceipts.js";
+import { persistBackupTargets, settlePendingBackupTargets } from "./backupTargets.js";
 import { logoutProfile } from "./logout.js";
 import { cancellationExitCode, installCancellationHandlers } from "./cancellation.js";
 import { scheduleBoundedNormalExit } from "./processExit.js";
@@ -70,8 +71,9 @@ function withCoreDeadline<T>(
   opened: OpenedStorage,
   operation: (signal: AbortSignal) => Promise<T>,
   label: string,
+  settleAfterCancellation = false,
 ): Promise<T> {
-  return opened.run(operation, label);
+  return opened.run(operation, label, undefined, { settleAfterCancellation });
 }
 
 async function withBackedUpMutation<T extends { id: string; backupTarget?: { treeId: string; fileId?: string; metadataEventId?: string } }>(
@@ -84,7 +86,7 @@ async function withBackedUpMutation<T extends { id: string; backupTarget?: { tre
     opened.storage,
     () => operation(signal),
     label,
-    { fileTreeId, signal, persist: (_targets, settled) => settled ? undefined : opened.persist() },
+    { fileTreeId, signal, persist: async (targets, settled) => { persistBackupTargets(targets, settled); if (!settled) await opened.persist(); } },
   ), label, undefined, { settleAfterCancellation: true }).catch((error: unknown) => {
     if (error instanceof core.MutationPartialError && error.backupTargets.length) {
       error.message += " Retry backup with `telecrypt-io storage key-safe setup`; do not repeat the mutation.";
@@ -105,12 +107,14 @@ async function withProfileStorage<T>(
   const opened = await openProfileStorage(signal);
   let operationFailed = false;
   let operationError: unknown;
+  let committedResult: T | undefined;
   try {
     if (requireKeySafe) {
       await requireReadyKeySafe(opened);
       await opened.run((operationSignal) => opened.storage.startSync(operationSignal), "initial Matrix sync");
     }
-    return await operation(opened);
+    committedResult = await operation(opened);
+    return committedResult;
   } catch (error) {
     operationFailed = true;
     operationError = error;
@@ -124,6 +128,11 @@ async function withProfileStorage<T>(
           [operationError, closeError],
           "storage operation and cleanup failed",
         );
+      }
+      const json = (committedResult as CommandResult | undefined)?.json;
+      const id = json?.id ?? json?.vaultId;
+      if (typeof id === "string") {
+        throw new core.MutationPartialError("command cleanup", [id], "mutation committed but local cleanup failed; do not repeat it", { cause: closeError });
       }
       throw closeError;
     }
@@ -377,10 +386,11 @@ storage
 
 storage
   .command("logout")
+  .option("--abandon-unconfirmed-recovery-key", "Permanently abandon access to the created Safe if its Recovery Key has not been saved")
   .description("Revoke the server session, then clear the local profile")
   .action(async (_opts, command: Command) => {
     await runAction(command, async (signal): Promise<CommandResult> => {
-      const result = await logoutProfile(profileDir(), signal);
+      const result = await logoutProfile(profileDir(), signal, { abandonUnconfirmedRecoveryKey: Boolean(_opts.abandonUnconfirmedRecoveryKey) });
       return {
         json: { loggedOut: true, serverLogout: result.serverLogout },
         text: result.hadSession ? "Logged out locally and on the server." : "Logged out locally.",
@@ -422,6 +432,7 @@ keySafe
         }
 
         if (status.state === "ready") {
+          await opened.run((signal) => settlePendingBackupTargets(opened.storage, signal), "pending exact key backups");
           await opened.run(
             (operationSignal) => waitForBackupSettled(opened.storage, undefined, operationSignal),
             "key backup settlement",
@@ -464,11 +475,13 @@ keySafe
           state: status.state,
           confirmationRequired,
           ...(savedTo ? { savedTo } : {}),
-          ...(!savedTo ? { recoveryKey: status.recoveryKey } : {}),
+          ...(!savedTo && !interactive ? { recoveryKey: status.recoveryKey } : {}),
         };
         const text = status.state === "ready"
           ? "The Decryption Key Safe is ready."
-          : savedTo
+          : interactive
+            ? "Recovery Key shown on the terminal. Confirm it was saved before logging out."
+            : savedTo
             ? `Recovery Key saved to ${safeOutputField(savedTo)}. Run telecrypt-io storage key-safe confirm-saved after preserving it.`
             : [
                 DECRYPTION_KEY_SAFE_WARNING,
@@ -695,7 +708,7 @@ vault
     await runAction(command, async (signal): Promise<CommandResult> => {
       validateSharedMatrixUserId(userId);
       return withProfileStorage(signal, async (opened) => {
-        const result = await withCoreDeadline(opened, (operationSignal) => core.shareVault(opened.storage, vaultId, userId, opts.role, { signal: operationSignal }), "vault share");
+        const result = await withCoreDeadline(opened, (operationSignal) => core.shareVault(opened.storage, vaultId, userId, opts.role, { signal: operationSignal }), "vault share", true);
         return {
           json: { ...result },
           text: `Set ${safeOutputField(result.userId)} to ${safeOutputField(result.role)} for ${safeOutputField(result.vaultId)} (root membership: ${safeOutputField(result.rootMembership)})`,
@@ -730,7 +743,7 @@ vault
     await runAction(command, async (signal): Promise<CommandResult> => {
       validateSharedMatrixUserId(userId);
       return withProfileStorage(signal, async (opened) => {
-        const result = await withCoreDeadline(opened, (operationSignal) => core.unshareVault(opened.storage, vaultId, userId, { signal: operationSignal }), "vault unshare");
+        const result = await withCoreDeadline(opened, (operationSignal) => core.unshareVault(opened.storage, vaultId, userId, { signal: operationSignal }), "vault unshare", true);
         return { json: { ...result }, text: `Removed ${safeOutputField(result.userId)} from ${safeOutputField(result.vaultId)}` };
       });
     });
@@ -797,7 +810,7 @@ file
   });
 
 file.command("pending-uploads").description("List saved media receipts after an interrupted upload").action(async (_opts, command: Command) => {
- await runAction(command, async (): Promise<CommandResult> => { const uploads = pendingUploads(); return { json: { uploads }, text: JSON.stringify(uploads) }; });
+ await runAction(command, async (): Promise<CommandResult> => { const lock = acquireProfileLock(); try { const uploads = pendingUploads(undefined, lock); return { json: { uploads }, text: JSON.stringify(uploads) }; } finally { lock.release(); } });
 });
 
 file

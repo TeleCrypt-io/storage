@@ -62,6 +62,15 @@ function Shell() {
   const onReadinessChange = useCallback((ready: boolean) => {
     setReadyStorage(ready ? storage : null);
   }, [storage]);
+  const [abandonLogout, setAbandonLogout] = useState(false);
+  const [confirmAbandon, setConfirmAbandon] = useState(false);
+  const [logoutCheckError, setLogoutCheckError] = useState<string | null>(null);
+  async function requestLogout() {
+    try {
+      if ((await storage?.keySafe.getStatus())?.state === "confirmation-required") { setAbandonLogout(true); return; }
+      await logout();
+    } catch { setLogoutCheckError("Could not check the Recovery Key. Retry before logging out."); }
+  }
   const [view, setView] = useState<View>("vaults");
 
   if (status === "signed-out" || status === "error") {
@@ -104,7 +113,7 @@ function Shell() {
         <button
           type="button"
           className="link"
-          onClick={() => void logout()}
+          onClick={() => void requestLogout()}
           disabled={logoutPending}
           data-testid="logout"
         >
@@ -112,6 +121,15 @@ function Shell() {
         </button>
       </header>
       <main className="app-main">
+        {logoutCheckError && <p role="alert">{logoutCheckError}</p>}
+        {abandonLogout && <div role="dialog" aria-modal="true" aria-label="Unconfirmed Recovery Key" data-testid="logout-unconfirmed-recovery-key">
+          <p>Save your Recovery Key and confirm it in Decryption Key Safe first.</p>
+          <button onClick={() => { setView("recovery"); setAbandonLogout(false); }} data-testid="logout-save-recovery-key">Save and confirm my key</button>
+          <label><input type="checkbox" checked={confirmAbandon} onChange={(e) => setConfirmAbandon(e.target.checked)} data-testid="logout-abandon-recovery-key-confirm" />I understand that abandoning the unconfirmed Recovery Key permanently locks access to the created Safe.</label>
+          <button disabled={!confirmAbandon || logoutPending} onClick={() => { setAbandonLogout(false); setConfirmAbandon(false); void logout({ abandonUnconfirmedRecoveryKey: true }); }} data-testid="logout-abandon-recovery-key">Abandon key and log out</button>
+          <button onClick={() => { setAbandonLogout(false); setConfirmAbandon(false); }}>Cancel</button>
+        </div>}
+
         {error && (
           <p className="error" data-testid="shell-error">
             {error}

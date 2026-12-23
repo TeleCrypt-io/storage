@@ -69,8 +69,8 @@ describe("OIDC session refresh persistence", () => {
   });
 
   it("rejects malformed rotated bearer tokens before profile persistence", () => {
-    expect(() => withRefreshedTokens(SESSION, { accessToken: "bad\naccess" })).toThrow(/invalid token/);
-    expect(() => withRefreshedTokens(SESSION, { accessToken: "access-next", refreshToken: "bad refresh" })).toThrow(/invalid token/);
+    expect(() => withRefreshedTokens(SESSION, { accessToken: "bad\naccess" })).toThrow(/invalid (?:access |refresh )?token/);
+    expect(() => withRefreshedTokens(SESSION, { accessToken: "access-next", refreshToken: "bad refresh" })).toThrow(/invalid (?:access |refresh )?token/);
   });
 
   it("rejects a token endpoint outside the bound issuer origin", async () => {

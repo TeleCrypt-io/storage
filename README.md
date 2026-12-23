@@ -9,12 +9,22 @@ See [`LICENSE`](./LICENSE) for licensing.
 Storage Web development supports Node.js `>=24.22.1`; release tooling pins Node.js `24.22.1` and
 npm `11.19.0`.
 
-Storage discovers its OAuth issuer and endpoints from Matrix auth metadata. The issuer may be
-hosted separately from the homeserver; login and token refresh use those advertised endpoints while
-binding the browser session to the discovered issuer. Logout uses the advertised revocation endpoint
-when present and falls back to the trusted homeserver's Matrix logout endpoint when it is omitted.
-If Matrix rejects the access token as unknown, Web refreshes through the discovered issuer's token
-endpoint and retries; local session state remains until logout is confirmed.
+In the deployed TeleCrypt topology, Matrix and MAS OAuth endpoints share the backend origin
+(`backend.telecrypt.io`, or its Stage counterpart). Storage Web is served separately on the
+Storage origin. Matrix auth metadata supplies the OAuth endpoint paths; the saved session binds
+tokens to that issuer, and a changed issuer is never substituted for revocation or refresh.
+Restore the original issuer to finish an old login, or end its session in the original account
+settings before operator-assisted recovery. Arbitrary third-party issuer topology is not a
+deployment guarantee.
+
+Logout settles exact backups and protects newly generated, unconfirmed Recovery Keys. The dialog
+first offers saving and confirmation; deliberate abandonment requires a separate checkbox explaining
+that it permanently locks access to the created Safe. Incomplete upload receipts must be cleaned up
+before logout. Receipts and exact backup targets survive reload and tab closure in localStorage.
+Tokens remain tab-scoped; the local cleanup obligation contains only homeserver/user/device identity.
+That obligation is recorded before revocation, retained through failed or blocked IndexedDB deletion,
+and resumed at startup without clearing a newer session. Replacement login settles the old client
+before revocation and local cleanup.
 
 Storage Web reserves one browser tab per origin before importing the application or
 opening its encryption database. Close the other tab and reload if Storage is already open.
@@ -28,3 +38,8 @@ Pushes to `stage` build and publish that exact commit. Manual dispatches run fro
 defaults to the current `stage` head, while Production requires a `storage-web-vX.Y.Z` release tag.
 When a release tag is supplied, the workflow publishes its verified `.tar.gz` archive without
 building it again.
+
+Release workflows prepare and test with read-only permissions, then publish prepared artifacts in
+separate jobs. UI tags resolve to a commit once; checkout and toolchain selection use that commit.
+`prepare-storage-release.sh` verifies and renders without destination credentials;
+`publish-storage-release.sh` uploads the prepared directory with credentials supplied only to that step.

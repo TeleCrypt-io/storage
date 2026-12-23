@@ -109,7 +109,11 @@ export function FileManager() {
   function handlePartialUpload(expectedStorage: core.TeleCryptIOStorage, failure: core.MutationPartialError) {
     if (!session) return false;
     const isCurrent = storageRef.current === expectedStorage && !accountSignal?.aborted;
-    const [mediaId, fileId] = failure.completedIds;
+    const { mediaId, fileId } = failure instanceof core.UploadPartialError ? failure.uploadReceipt : { mediaId: failure.completedIds[0], fileId: failure.completedIds[1] };
+    if (failure instanceof core.UploadPartialError && failure.outcome !== "incomplete") {
+      if (isCurrent) setCleanupError(formatOperationError(failure));
+      return true;
+    }
     if (failure.operation !== "file upload" || !failure.treeId || !mediaId) return false;
     const target = { treeId: failure.treeId, mediaId, fileId };
     if (isCurrent) {

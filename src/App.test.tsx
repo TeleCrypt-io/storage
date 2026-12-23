@@ -1,5 +1,5 @@
 import { matrixEvents } from "./testMatrixEvents";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act, render, renderHook, screen, waitFor, fireEvent } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import App from "./App";
@@ -206,6 +206,8 @@ async function openVault(
   return user;
 }
 
+afterEach(() => vi.useRealTimers());
+
 beforeEach(() => {
   matrixEvents.removeAllListeners();
   localStorage.clear();
@@ -390,39 +392,39 @@ describe("login", () => {
     expect(screen.getByTestId("no-vaults")).toBeInTheDocument();
   });
 
-  it("reports an incomplete stored OIDC session", () => {
+  it("reports an incomplete stored OIDC session", async () => {
     sessionStorage.setItem(
       "telecrypt-io-ui:session",
       JSON.stringify({ ...SESSION, refreshToken: undefined }),
     );
     render(<App />);
-    expect(screen.getByTestId("auth-error")).toHaveTextContent("Stored session is invalid");
+    expect(await screen.findByTestId("auth-error")).toHaveTextContent("Stored session is invalid");
     expect(screen.getByTestId("oidc-login")).toBeInTheDocument();
     expect(core.TeleCryptIOStorage.create).not.toHaveBeenCalled();
     expect(sessionStorage.getItem("telecrypt-io-ui:session")).toBeNull();
   });
 
-  it("reports a saved session without a device identity before building a refresh adapter", () => {
+  it("reports a saved session without a device identity before building a refresh adapter", async () => {
     const incomplete = { ...SESSION } as Record<string, unknown>;
     delete incomplete.deviceId;
     sessionStorage.setItem("telecrypt-io-ui:session", JSON.stringify(incomplete));
 
     render(<App />);
 
-    expect(screen.getByTestId("auth-error")).toHaveTextContent("Stored session is invalid");
+    expect(await screen.findByTestId("auth-error")).toHaveTextContent("Stored session is invalid");
     expect(screen.getByTestId("oidc-login")).toBeInTheDocument();
     expect(core.buildTokenRefreshFunction).not.toHaveBeenCalled();
     expect(core.TeleCryptIOStorage.createFromOidc).not.toHaveBeenCalled();
     expect(sessionStorage.getItem("telecrypt-io-ui:session")).toBeNull();
   });
 
-  it("reports a saved session for a different runtime homeserver", () => {
+  it("reports a saved session for a different runtime homeserver", async () => {
     sessionStorage.setItem(
       "telecrypt-io-ui:session",
       JSON.stringify({ ...SESSION, homeserver: "https://unexpected.example.test" }),
     );
     render(<App />);
-    expect(screen.getByTestId("auth-error")).toHaveTextContent("Stored session is invalid");
+    expect(await screen.findByTestId("auth-error")).toHaveTextContent("Stored session is invalid");
     expect(screen.getByTestId("oidc-login")).toBeInTheDocument();
     expect(core.TeleCryptIOStorage.createFromOidc).not.toHaveBeenCalled();
     expect(sessionStorage.getItem("telecrypt-io-ui:session")).toBeNull();
@@ -438,7 +440,7 @@ describe("login", () => {
     render(<App />);
 
     expect(await screen.findByTestId("auth-error")).toHaveTextContent(
-      "Authentication issuer changed; log in again",
+      "Authentication issuer changed. Restore the original authentication issuer",
     );
     expect(core.TeleCryptIOStorage.createFromOidc).not.toHaveBeenCalled();
   });
@@ -537,7 +539,7 @@ describe("login", () => {
     await user.click(screen.getByTestId("logout"));
 
     expect(screen.queryByTestId("current-user")).not.toBeInTheDocument();
-    expect(screen.getByTestId("auth-error")).toHaveTextContent("Session revocation failed");
+    expect(await screen.findByTestId("auth-error")).toHaveTextContent("Session revocation failed");
     expect(screen.getByTestId("auth-error")).not.toHaveTextContent("token-body-secret");
     expect(sessionStorage.getItem("telecrypt-io-ui:session")).not.toBeNull();
     expect(storage.stopClient).toHaveBeenCalled();
@@ -578,7 +580,7 @@ describe("login", () => {
     expect(await screen.findByTestId("auth-error")).toHaveTextContent(
       "Session persistence failed",
     );
-    expect(screen.getByTestId("auth-error")).toHaveTextContent("session storage write failed");
+    expect(await screen.findByTestId("auth-error")).toHaveTextContent("session storage write failed");
     expect(screen.getByTestId("oidc-login")).toBeInTheDocument();
     saveSpy.mockRestore();
     window.history.replaceState({}, "", "/");
@@ -638,8 +640,7 @@ describe("login", () => {
       expect(core.TeleCryptIOStorage.createFromOidc).toHaveBeenCalled();
 
       await act(async () => {
-        vi.advanceTimersByTime(120_000);
-        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(120_000);
       });
       expect(screen.getByTestId("auth-error")).toHaveTextContent("Connection timed out after 120s");
       expect(vi.getTimerCount()).toBe(0);
@@ -924,7 +925,7 @@ describe("vault contents", () => {
 
   it("uploads a picked file via core.uploadFile", async () => {
     const user = await openVault();
-    vi.mocked(core.uploadFile).mockResolvedValue({ id: "$new", name: "hello.txt", ownerUserId: SESSION.userId });
+    vi.mocked(core.uploadFile).mockResolvedValue({ id: "$new", name: "hello.txt", ownerUserId: SESSION.userId, backupState: "settled", uploadReceipt: { treeId: "!vault:localhost", mediaId: "mxc://localhost/file", fileId: "$new", listingEventId: "$listing" }, backupTarget: { treeId: "!vault:localhost", fileId: "$new", metadataEventId: "$new" } });
     vi.mocked(core.listFiles).mockResolvedValue([{
       id: "$new", name: "hello.txt", ownerUserId: SESSION.userId, canRename: true, canDelete: true,
     }]);
@@ -1408,4 +1409,17 @@ describe("Decryption Key Safe", () => {
     expect(storage.keySafe.setup).not.toHaveBeenCalled();
     expect(screen.queryByTestId("setup-key-safe")).not.toBeInTheDocument();
   });
+});
+
+it("offers key preservation and requires a separate deliberate abandonment confirmation before logout", async () => {
+  const { storage, user } = await loginAndReachVaults();
+  storage.keySafe.getStatus.mockResolvedValue({ state: "confirmation-required", recoveryKey: "pending-key" });
+  await user.click(screen.getByTestId("logout"));
+  expect(await screen.findByTestId("logout-unconfirmed-recovery-key")).toBeInTheDocument();
+  expect(screen.getByTestId("logout-save-recovery-key")).toBeEnabled();
+  expect(screen.getByTestId("logout-abandon-recovery-key")).toBeDisabled();
+  expect(revocation.revokeOidcSession).not.toHaveBeenCalled();
+  await user.click(screen.getByTestId("logout-abandon-recovery-key-confirm"));
+  await user.click(screen.getByTestId("logout-abandon-recovery-key"));
+  await waitFor(() => expect(revocation.revokeOidcSession).toHaveBeenCalled());
 });

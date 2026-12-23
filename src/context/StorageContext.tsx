@@ -1,3 +1,5 @@
+import { loadPendingUploads } from "../lib/pendingUploads";
+import { rememberLocalCleanup, finishLocalCleanup, resumeLocalCleanup } from "../lib/localCleanup";
 import {
   createContext,
   useCallback,
@@ -15,12 +17,10 @@ import {
   loadPendingRevocations,
   loadSession,
   loadOidcLoginIntent,
-  savePendingRevocation,
   saveSessionIfCurrent,
   sameSessionIdentity,
   isSessionToken,
   SESSION_CLEANUP_PENDING_ERROR,
-  SESSION_CLEANUP_PERSISTENCE_ERROR,
   SESSION_PERSISTENCE_ERROR,
   type Session,
 } from "../lib/session";
@@ -33,7 +33,7 @@ import {
 } from "../lib/oidcCallback";
 import { revokeOrRemember } from "../lib/revokeSession";
 import { withAccountSignal } from "../lib/accountOperation";
-import { settleKeyBackupBeforeLogout, startBackupTracking, stopBackupTracking } from "../lib/keyBackup";
+import { resumeBackupTracking, settleKeyBackupBeforeLogout, startBackupTracking, stopBackupTracking } from "../lib/keyBackup";
 
 export type ConnectionStatus = "signed-out" | "connecting" | "ready" | "error";
 
@@ -63,7 +63,7 @@ interface StorageContextValue {
    * (navigates away). Sets `status`/`error` if discovery/DCR fail before
    * the redirect. */
   loginWithOidc: () => Promise<void>;
-  logout: () => Promise<void>;
+  logout: (options?: { abandonUnconfirmedRecoveryKey?: boolean }) => Promise<void>;
   logoutPending: boolean;
 }
 
@@ -225,7 +225,7 @@ export function StorageProvider({ children }: { children: ReactNode }) {
             const { homeserver, serverName } = getRuntimeSettings();
             const authMetadata = await core.discoverOidcIssuer(homeserver, abortController.signal);
             if (core.validateOidcEndpoint(authMetadata.issuer, "OIDC issuer") !== s.oidcIssuer) {
-              throw new Error("Authentication issuer changed; log in again");
+              throw new Error("Authentication issuer changed. Restore the original authentication issuer to revoke this login, or end its session in the original account settings.");
             }
             core.validateOidcEndpoint(
               authMetadata.token_endpoint,
@@ -243,11 +243,7 @@ export function StorageProvider({ children }: { children: ReactNode }) {
                   throw new Error("OIDC token response is invalid");
                 }
                 const previousSession = currentSession;
-                const nextSession = {
-                  ...currentSession,
-                  accessToken: tokens.accessToken,
-                  refreshToken: tokens.refreshToken ?? currentSession.refreshToken,
-                };
+                const nextSession = core.applyRefreshedTokens(currentSession, tokens);
                 try {
                   if (gen !== connectGenRef.current || !saveSessionIfCurrent(nextSession, previousSession)) {
                     throw new Error("Session is no longer active");
@@ -312,6 +308,7 @@ export function StorageProvider({ children }: { children: ReactNode }) {
           accountAbortRef.current = accountAbortController;
           setAccountSignal(accountAbortController.signal);
           startBackupTracking(client);
+          storageRef.current = client;
           setStorage(client);
           sessionRef.current = currentSession;
           setSession(currentSession);
@@ -372,6 +369,7 @@ export function StorageProvider({ children }: { children: ReactNode }) {
     oidcAbortRef.current = null;
     logoutInflightRef.current?.controller.abort();
     logoutInflightRef.current = null;
+    setLogoutPending(false);
     sessionRef.current = null;
     setStorage(null);
     setSession(null);
@@ -416,7 +414,8 @@ export function StorageProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
-    const restoreExistingSession = () => {
+    const restoreExistingSession = async () => {
+      try { await resumeLocalCleanup(); } catch (error) { setError(formatOperationError(error)); setStatus("error"); return; }
       let pendingCleanup: number;
       try {
         pendingCleanup = loadPendingRevocations().length;
@@ -564,6 +563,23 @@ export function StorageProvider({ children }: { children: ReactNode }) {
 
   const loginWithOidc = useCallback(
     async () => {
+      let live = storageRef.current;
+      try {
+        const existing = loadSession();
+        if (!live && existing) {
+          await connect(existing);
+          live = storageRef.current;
+          if (!live) throw new Error("Resume the existing session and settle its pending changes before replacing this login. If the issuer changed, restore the original issuer or end the old session in its account settings.");
+        }
+        if (live) {
+          const safe = await live.keySafe.getStatus();
+          if (safe.state === "confirmation-required") throw new Error("Save and confirm the Recovery Key in Decryption Key Safe before replacing this login, or deliberately abandon it using Log out.");
+          await settleKeyBackupBeforeLogout(live);
+        }
+        if (sessionRef.current && loadPendingUploads(sessionRef.current).length) throw new Error("Finish or clean up pending uploads in Files before replacing this login.");
+        if (sessionRef.current) rememberLocalCleanup(sessionRef.current);
+        await resumeLocalCleanup();
+      } catch (error) { if (live) resumeBackupTracking(live); setError(formatOperationError(error)); return; }
       const connectionCleanupError = invalidateActiveConnection();
       if (connectionCleanupError) {
         const msg = formatOperationError(connectionCleanupError);
@@ -597,10 +613,10 @@ export function StorageProvider({ children }: { children: ReactNode }) {
         if (oidcAbortRef.current === loginAbortController) oidcAbortRef.current = null;
       }
     },
-    [appendLog, beginConnecting, invalidateActiveConnection, resetConnection],
+    [appendLog, beginConnecting, connect, invalidateActiveConnection, resetConnection],
   );
 
-  const logout = useCallback(async () => {
+  const logout = useCallback(async (options?: { abandonUnconfirmedRecoveryKey?: boolean }) => {
     const inflight = logoutInflightRef.current;
     if (inflight && inflight.generation === connectGenRef.current) {
       return inflight.promise;
@@ -618,8 +634,15 @@ export function StorageProvider({ children }: { children: ReactNode }) {
     setError(null);
     const operation = (async () => {
       try {
-        if (targetStorage) await settleKeyBackupBeforeLogout(targetStorage);
+        if (targetStorage) {
+          const safe = await targetStorage.keySafe.getStatus();
+          if (safe.state === "confirmation-required" && !options?.abandonUnconfirmedRecoveryKey) throw new Error("Save and confirm the Recovery Key before logging out, or explicitly confirm abandoning access to the created Safe.");
+          await settleKeyBackupBeforeLogout(targetStorage);
+        }
+        if (loadPendingUploads(target).length) throw new Error("Upload receipts remain. Finish or clean up pending uploads in Files before logging out.");
+        rememberLocalCleanup(target);
       } catch (error) {
+        if (targetStorage) resumeBackupTracking(targetStorage);
         if (generation === connectGenRef.current) {
           setError(formatOperationError(error));
           setLogoutPending(false);
@@ -659,16 +682,7 @@ export function StorageProvider({ children }: { children: ReactNode }) {
             !latest ||
             (latest.accessToken === current.accessToken && latest.refreshToken === current.refreshToken)
           ) {
-            const prefix = `telecrypt-io-storage::${target.userId}::${target.deviceId}`;
-            for (const suffix of ["::matrix-sdk-crypto", "::matrix-sdk-crypto-meta", "::key-safe"]) {
-              await new Promise<void>((resolve, reject) => {
-                const request = indexedDB.deleteDatabase(prefix + suffix);
-                request.onsuccess = () => resolve();
-                request.onerror = () => reject(new Error("Could not erase local encryption keys"));
-                // IndexedDB completes deletion after the crypto engine's closing connections drain.
-                request.onblocked = () => setError("Finishing local key cleanup. Close other sessions using this device if cleanup remains blocked.");
-              });
-            }
+            await finishLocalCleanup(target);
             if (generation !== connectGenRef.current) return;
             const afterCleanup = loadSession();
             if (afterCleanup && !sameSessionIdentity(afterCleanup, target)) {
@@ -683,30 +697,12 @@ export function StorageProvider({ children }: { children: ReactNode }) {
           current = latest;
         }
       } catch (err) {
-        let recorded = false;
-        let persistenceError: unknown;
-        try {
-          const latest = loadSession();
-          const retryTarget = latest && sameSessionIdentity(latest, target) ? latest : current;
-          recorded = savePendingRevocation(retryTarget);
-        } catch (saveError) {
-          persistenceError = saveError;
-        }
-        if (generation === connectGenRef.current) {
-          resetConnection(
-            false,
-            recorded
-              ? err
-              : preserveFailure(
-                err,
-                persistenceError ?? new Error(SESSION_CLEANUP_PERSISTENCE_ERROR),
-              ),
-          );
-          setLogoutPending(false);
-        }
+        // Revocation owns its retry record; deletion owns its non-secret
+        // obligation. Do not retain revoked credentials after cleanup fails.
+        if (generation === connectGenRef.current) resetConnection(false, err);
         return;
       } finally {
-        if (generation === connectGenRef.current) setLogoutPending(false);
+        if (!logoutInflightRef.current || logoutInflightRef.current.controller === logoutController) setLogoutPending(false);
       }
     })();
     logoutInflightRef.current = {

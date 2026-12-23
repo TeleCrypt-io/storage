@@ -165,14 +165,12 @@ export function MembersPanel({ vaultId }: { vaultId: string }) {
     setBusy(true);
     setError(null);
     try {
-      await withAccountSignal(
-        accountSignal,
-        () => core.shareVault(expectedStorage, expectedVaultId, targetUserId, shareRole, {
+      await core.shareVault(expectedStorage, expectedVaultId, targetUserId, shareRole, {
           signal: accountSignal ?? undefined,
-        }),
-      );
+        });
       if (isCurrent()) {
         setShareUserId("");
+        setShareRole("viewer");
         await refresh();
       }
     } catch (err) {
@@ -201,13 +199,13 @@ export function MembersPanel({ vaultId }: { vaultId: string }) {
     setBusy(true);
     setError(null);
     try {
-      await withAccountSignal(accountSignal, () => core.shareVault(
+      await core.shareVault(
         expectedStorage,
         expectedVaultId,
         userId,
         role,
         { signal: accountSignal ?? undefined },
-      ));
+      );
       if (isCurrent()) await refresh();
     } catch (err) {
       if (isCurrent()) setError(formatOperationError(err));
@@ -237,12 +235,9 @@ export function MembersPanel({ vaultId }: { vaultId: string }) {
     setBusy(true);
     setError(null);
     try {
-      await withAccountSignal(
-        accountSignal,
-        () => core.unshareVault(expectedStorage, expectedVaultId, userId, {
+      await core.unshareVault(expectedStorage, expectedVaultId, userId, {
           signal: accountSignal ?? undefined,
-        }),
-      );
+        });
       if (isCurrent()) await refresh();
     } catch (err) {
       if (isCurrent()) setError(formatOperationError(err));

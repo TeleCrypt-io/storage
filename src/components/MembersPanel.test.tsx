@@ -226,3 +226,16 @@ describe("MembersPanel access state", () => {
   });
 
 });
+
+it("resets the next invitation to Viewer after inviting an Owner", async () => {
+  vi.mocked(core.listMembers).mockResolvedValue([]);
+  vi.mocked(core.shareVault).mockResolvedValue({ vaultId: "!vault:localhost", userId: "@bob:localhost:8008", role: "owner", rootMembership: "invite" });
+  const user = userEvent.setup();
+  render(<MembersPanel vaultId="!vault:localhost" />);
+  await user.type(screen.getByTestId("share-user-id"), "@bob:localhost:8008");
+  await waitFor(() => expect(screen.getByTestId("share-role")).toBeEnabled());
+  await user.selectOptions(screen.getByTestId("share-role"), "owner");
+  await user.click(screen.getByTestId("share-submit"));
+  await waitFor(() => expect(screen.getByTestId("share-user-id")).toHaveValue(""));
+  expect(screen.getByTestId("share-role")).toHaveValue("viewer");
+});

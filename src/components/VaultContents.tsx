@@ -291,6 +291,8 @@ export function VaultContents({
       if (request === refreshRequestRef.current && isCurrentRefresh()) {
         setFiles(null);
         setSubfolders(null);
+        setTreeActions(null);
+        setFolderActions({});
         setRefreshError(formatOperationError(err));
       }
     }

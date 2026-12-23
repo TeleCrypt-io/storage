@@ -19,6 +19,8 @@ import {
 import type { ProfileLock } from "./profile.js";
 import { assertTrustedHomeserver } from "./oidc.js";
 import { commandSignal } from "./cancellation.js";
+import { settlePendingBackupTargets } from "./backupTargets.js";
+import { pendingUploads } from "./uploadReceipts.js";
 import { openStorage, waitForBackupSettled } from "./storage.js";
 
 const DEFAULT_LOGOUT_TIMEOUT_MS = 10_000;
@@ -77,6 +79,7 @@ export function finishRemoteLogout(dir: string = profileDir(), heldLock?: Profil
 export async function logoutProfile(
   dir: string = profileDir(),
   signal: AbortSignal = commandSignal,
+  options: { abandonUnconfirmedRecoveryKey?: boolean } = {},
 ): Promise<LogoutResult> {
   const lock = acquireProfileLock(dir);
   let operationFailed = false;
@@ -88,7 +91,7 @@ export async function logoutProfile(
     if (session && pending) {
       throw new StorageError("profile contains both complete and pending login state; inspect it before retrying");
     }
-    const revocable = session ?? pending;
+    let revocable = session ?? pending;
     if (revocable && !remoteAlreadyRevoked) {
       if (session) {
         const opened = await openStorage(dir, signal, true, lock);
@@ -96,6 +99,10 @@ export async function logoutProfile(
         try {
           await opened.run(async (operationSignal) => {
             const status = await opened.storage.keySafe.getStatus(operationSignal);
+            if (status.state === "confirmation-required" && !options.abandonUnconfirmedRecoveryKey) {
+              throw new StorageError("Recovery Key is unconfirmed. Save it with `telecrypt-io storage key-safe setup --output <new-private-file>`, then run `telecrypt-io storage key-safe confirm-saved`. To deliberately abandon it and permanently lock access to the created Safe, use logout --abandon-unconfirmed-recovery-key.");
+            }
+            await settlePendingBackupTargets(opened.storage, operationSignal, dir, lock);
             if (status.state !== "ready") return;
             await waitForBackupSettled(opened.storage, undefined, operationSignal);
           },
@@ -110,15 +117,19 @@ export async function logoutProfile(
           if (backupError) throw new AggregateError([backupError, error], "key backup and profile cleanup failed; retry logout");
           throw error;
         }
-        if (backupError) throw new StorageError("key backup did not settle; keep this profile and retry logout", { cause: backupError });
+        if (backupError) throw new StorageError(backupError instanceof StorageError ? backupError.message : "key backup did not settle; keep this profile and retry logout", { cause: backupError });
       }
+      // Shutdown can persist rotated credentials; read only now, under this lock.
+      revocable = readSession(dir, lock) ?? readPendingSession(dir, lock);
+      if (!revocable) throw new StorageError("logout credentials disappeared; preserve the profile and retry");
+      if (pendingUploads(dir, lock).length) throw new StorageError("Upload receipts remain. Settle committed uploads or run storage file cleanup-upload before logout; retain this profile.");
       await requestServerLogout(
         revocable,
         DEFAULT_LOGOUT_TIMEOUT_MS,
         signal,
         (credentials) => {
           if (session) {
-            writeSessionUnlocked({ ...session, ...credentials }, dir, lock);
+            writeSessionUnlocked({ ...readSession(dir, lock)!, ...credentials }, dir, lock);
           } else if (pending) {
             writePendingSessionUnlocked({ ...pending, ...credentials }, dir, lock);
           }

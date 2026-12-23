@@ -1,10 +1,10 @@
+import { applyRefreshedTokens } from "@telecrypt-io/storage/core";
 import "fake-indexeddb/auto";
 import { CryptoEvent } from "matrix-js-sdk/lib/crypto-api/index.js";
 import { TeleCryptIOStorage } from "@telecrypt-io/storage";
 import {
   acquireProfileLock,
   cryptoSnapshotPath,
-  isOpaqueValue,
   profileDir,
   type ProfileLock,
   readSession,
@@ -48,14 +48,7 @@ export function withRefreshedTokens(
   session: Session,
   tokens: { accessToken: string; refreshToken?: string },
 ): Session {
-  if (!isOpaqueValue(tokens.accessToken) || (tokens.refreshToken !== undefined && !isOpaqueValue(tokens.refreshToken))) {
-    throw new StorageError("OIDC refresh response contained an invalid token");
-  }
-  return {
-    ...session,
-    accessToken: tokens.accessToken,
-    refreshToken: tokens.refreshToken ?? session.refreshToken,
-  };
+  return applyRefreshedTokens(session, tokens);
 }
 
 interface RefreshState {

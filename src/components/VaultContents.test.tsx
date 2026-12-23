@@ -51,11 +51,14 @@ function fileInfo(
   name: string,
   ownerUserId = ALICE,
   permissions: { canRename?: boolean; canDelete?: boolean } = {},
-): core.ListedFileInfo {
+): core.ListedFileInfo & core.UploadResult {
   return {
     id,
     name,
     ownerUserId,
+    backupState: "settled",
+    uploadReceipt: { treeId: "!vault:localhost", mediaId: "mxc://localhost/file", fileId: id, listingEventId: "$listing" },
+    backupTarget: { treeId: "!vault:localhost", fileId: id, metadataEventId: id },
     canRename: permissions.canRename ?? true,
     canDelete: permissions.canDelete ?? ownerUserId === ALICE,
   };
@@ -257,7 +260,7 @@ describe("VaultContents mutation identity", () => {
   });
 
   it("ignores an old upload error after navigating to another tree", async () => {
-    const upload = deferred<{ id: string; name: string; ownerUserId: string }>();
+    const upload = deferred<core.UploadResult>();
     vi.mocked(core.uploadFile).mockReturnValue(upload.promise);
     const user = userEvent.setup();
     const onFolderDeleted = vi.fn<(folderId: string) => void>();

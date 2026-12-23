@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { validateCanonicalMatrixUserId, validateMatrixDeviceId, validateOidcEndpoint } from "@telecrypt-io/storage/core";
 import { expectedMatrixServerName } from "./topology.js";
@@ -156,6 +157,8 @@ export function uploadReceiptsPath(dir: string = profileDir()): string {
   return path.join(dir, "pending-uploads.json");
 }
 
+export function backupTargetsPath(dir: string = profileDir()): string { return path.join(dir, "pending-key-backups.json"); }
+
 export function cryptoSnapshotPath(dir: string = profileDir()): string {
   return path.join(dir, "crypto.snapshot");
 }
@@ -164,7 +167,6 @@ export function logoutMarkerPath(dir: string = profileDir()): string {
   return path.join(dir, "logout-complete");
 }
 
-const profileLockPath = (dir: string): string => path.join(dir, ".profile.lock");
 function serializeSession(value: Session | PendingSession, label: string): string {
   const serialized = JSON.stringify(value, null, 2);
   if (typeof serialized !== "string") {
@@ -178,27 +180,6 @@ function profilePath(directory: string, name: string): string {
     throw new Error("profile file name is invalid");
   }
   return path.join(directory, name);
-}
-
-/** Restores a quarantined lock only when the destination is still absent.
- * `rename(2)` replaces an existing destination, which could overwrite a lock
- * acquired by another process during stale-lock recovery. A same-directory
- * hard link gives us atomic create-if-absent semantics without a dependency. */
-function restoreLockWithoutReplacement(directory: string, sourceName: string, destinationName: string): void {
-  const source = profilePath(directory, sourceName);
-  const destination = profilePath(directory, destinationName);
-  try {
-    fs.linkSync(source, destination);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-      // A new owner won the race. Preserve that lock and discard only our
-      // quarantined stale copy.
-      fs.rmSync(source);
-      return;
-    }
-    throw error;
-  }
-  fs.rmSync(source);
 }
 
 function profileSecurityError(target: string, reason: string): Error {
@@ -253,121 +234,27 @@ export function throwWithLockReleaseFailure(lock: ProfileLock, primary: unknown)
   throw primary;
 }
 
-/**
- * Holds an exclusive lock for the lifetime of a storage command.  The lock is
- * a private file in the already owner-checked profile directory.  A dead
- * process's lock is recoverable; a live owner's lock is never stolen.
- */
-export function acquireProfileLock(dir: string = profileDir()): ProfileLock {
+/** Linux flock locks the inherited open file description, not the helper PID.
+ * The short-lived helper exits after acquisition; our directory descriptor
+ * keeps the lock until close (or process death). No removable lock pathname,
+ * waiting child, polling, or stale-owner recovery is involved. */
+export function acquireProfileLock(dir: string = profileDir(), timeoutSeconds = 1): ProfileLock {
   ensureProfileDir(dir);
   const directory = path.resolve(dir);
-  const lockPath = profilePath(directory, ".profile.lock");
-  const token = randomUUID();
-  const contents = JSON.stringify({ pid: process.pid, token });
-  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW;
-
-  const lock = (): ProfileLock => {
-    let released = false;
-    let quarantine: string | undefined;
-    return {
-      directory,
-      release: () => {
-        if (released) return;
-        if (!quarantine) {
-          quarantine = `${lockPath}.${randomUUID()}.release`;
-          try {
-            fs.renameSync(lockPath, quarantine);
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-              quarantine = undefined;
-              released = true;
-              return;
-            }
-            throw error;
-          }
-        }
-        const owner = readPrivateFileAt(directory, path.basename(quarantine))?.toString("utf8");
-        let ownsEntry = false;
-        try {
-          const parsed = owner ? (JSON.parse(owner) as { pid?: unknown; token?: unknown }) : undefined;
-          ownsEntry = parsed?.pid === process.pid && parsed.token === token;
-        } catch {
-          ownsEntry = false;
-        }
-        if (ownsEntry) fs.rmSync(quarantine);
-        else restoreLockWithoutReplacement(directory, path.basename(quarantine), ".profile.lock");
-        quarantine = undefined;
-        released = true;
-      },
-    };
-  };
-
-  for (;;) {
-    try {
-      const fd = fs.openSync(lockPath, flags, 0o600);
-      try {
-        fs.writeFileSync(fd, contents);
-      } catch (error) {
-        fs.closeSync(fd);
-        fs.rmSync(lockPath, { force: true });
-        throw error;
-      }
-      try {
-        fs.closeSync(fd);
-      } catch (error) {
-        fs.rmSync(lockPath, { force: true });
-        throw error;
-      }
-      return lock();
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    }
-
-    const owner = readPrivateFileAt(directory, ".profile.lock");
-    if (!owner) continue;
-    let pid: unknown;
-    try {
-      pid = (JSON.parse(owner.toString("utf8")) as { pid?: unknown }).pid;
-    } catch {
-      throw new Error("profile lock is invalid; inspect it before retrying");
-    }
-    if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
-      throw new Error("profile lock is invalid; inspect it before retrying");
-    }
-    try {
-      process.kill(pid, 0);
-      throw new Error("profile is busy; retry after the other storage command exits");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-    }
-
-    // Move the stale entry out of the way, then compare its contents before
-    // deleting it so concurrent recoveries never remove a replacement lock.
-    const quarantine = `${lockPath}.${randomUUID()}.stale`;
-    try {
-      fs.renameSync(lockPath, quarantine);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-      throw error;
-    }
-    try {
-      const movedOwner = readPrivateFileAt(directory, path.basename(quarantine));
-      if (!movedOwner || !movedOwner.equals(owner)) {
-        restoreLockWithoutReplacement(directory, path.basename(quarantine), ".profile.lock");
-        continue;
-      }
-      fs.rmSync(quarantine);
-    } catch (error) {
-      try {
-        if (fs.existsSync(quarantine)) {
-          restoreLockWithoutReplacement(directory, path.basename(quarantine), ".profile.lock");
-        }
-      } catch {
-        // The original failure is more useful; the quarantine path remains for inspection.
-      }
-      throw error;
-    }
-  }
+  const fd = fs.openSync(directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  try {
+    const result = spawnSync("flock", ["--exclusive", "--wait", String(timeoutSeconds), "3"], {
+      stdio: ["ignore", "ignore", "pipe", fd], timeout: (timeoutSeconds + 1) * 1000,
+    });
+    if (result.error) throw new Error("profile locking requires the Linux flock utility", { cause: result.error });
+    if (result.status !== 0) throw new Error("profile is busy; retry after the other storage command exits");
+  } catch (error) { fs.closeSync(fd); throw error; }
+  let released = false;
+  return { directory, release() {
+    if (released) return;
+    fs.closeSync(fd);
+    released = true;
+  } };
 }
 
 function profileDirectoryFor(dir: string, heldLock?: ProfileLock): string {
@@ -447,12 +334,11 @@ export function readPendingSession(
 }
 
 /** Refuses a new login when any previous profile state remains. The caller
- * must already hold the profile lock; the lock file itself is expected. */
+ * must already hold the profile directory lock. */
 export function assertFreshProfileUnlocked(dir: string = profileDir(), heldLock?: ProfileLock): void {
   if (!heldLock) ensureProfileDir(dir);
   const directory = profileDirectoryFor(dir, heldLock);
-  let entries = fs.readdirSync(directory);
-  entries = entries.filter((entry) => entry !== path.basename(profileLockPath(dir)));
+  const entries = fs.readdirSync(directory);
   if (entries.length > 0) {
     throw new Error("profile is not empty; run `telecrypt-io storage logout` before logging in again");
   }
@@ -484,6 +370,10 @@ export function writePrivateFile(
       fs.closeSync(fd);
     }
     fs.renameSync(temporary, target);
+    const directoryFd = fs.openSync(directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+    try { fs.fsyncSync(directoryFd); }
+    catch (error) { if (!["EINVAL", "ENOTSUP"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error; }
+    finally { fs.closeSync(directoryFd); }
   } finally {
     fs.rmSync(temporary, { force: true });
   }
@@ -554,6 +444,7 @@ export function clearProfileUnlocked(
     path.basename(pendingSessionPath(dir)),
     path.basename(cryptoSnapshotPath(dir)),
     path.basename(uploadReceiptsPath(dir)),
+    path.basename(backupTargetsPath(dir)),
   ];
   for (const file of [...files, marker]) {
     try {
@@ -568,7 +459,6 @@ export function clearProfileUnlocked(
     fs.rmSync(profilePath(directory, file), { force: true });
   }
   const remaining = fs.readdirSync(directory)
-    .filter((entry) => entry !== path.basename(profileLockPath(dir)))
     .filter((entry) => entry !== marker);
   if (remaining.length > 0) {
     throw new Error("profile cleanup is incomplete; inspect remaining private state before retrying");
