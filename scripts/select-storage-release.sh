@@ -24,7 +24,6 @@ case "$event_name" in
     test -z "$release_tag"
     test "$(git rev-parse HEAD)" = "$github_sha"
     selected_sha="$github_sha"
-    source_ref="$selected_sha"
     source_kind=branch
     metadata_source_ref=stage
     ;;
@@ -43,14 +42,12 @@ case "$event_name" in
       tag_ref="refs/tags/$release_tag"
       test "$(git cat-file -t "$tag_ref")" = tag
       selected_sha="$(git rev-parse "$tag_ref^{commit}")"
-      source_ref="$selected_sha"
       source_kind=release
       metadata_source_ref="$release_tag"
     else
       # Fetch the branch once, then pin all later work to the fetched commit.
       git fetch --no-tags origin refs/heads/stage >/dev/null
       selected_sha="$(git rev-parse 'FETCH_HEAD^{commit}')"
-      source_ref="$selected_sha"
       source_kind=branch
       metadata_source_ref=stage
     fi
@@ -61,6 +58,6 @@ case "$event_name" in
     ;;
 esac
 
-printf 'tag=%s\nsource_sha=%s\nsource_ref=%s\nsource_kind=%s\nmetadata_source_ref=%s\n' \
-  "$release_tag" "$selected_sha" "$source_ref" "$source_kind" \
+printf 'tag=%s\nsource_sha=%s\nsource_kind=%s\nmetadata_source_ref=%s\n' \
+  "$release_tag" "$selected_sha" "$source_kind" \
   "$metadata_source_ref"

@@ -81,7 +81,6 @@ pub async fn room(opened: &Opened, vault_id: &str, invited: bool) -> Result<Room
 }
 
 pub async fn create(opened: &Opened, name: &str) -> Result<Value> {
-    opened.mark_backup()?;
     let data = opened
         .session
         .request(
@@ -95,10 +94,6 @@ pub async fn create(opened: &Opened, name: &str) -> Result<Value> {
         .as_str()
         .ok_or_else(|| Error::new("vault creation returned no room ID"))?;
     let id = RoomId::parse(id).context("vault creation returned an invalid room ID")?;
-    opened
-        .settle()
-        .await
-        .map_err(|e| Error::partial(&e.to_string(), json!({"code":"MUTATION_PARTIAL","id":id})))?;
     Ok(json!({"id":id,"name":name}))
 }
 
@@ -116,16 +111,11 @@ pub async fn list(opened: &Opened) -> Result<Value> {
 
 pub async fn rename(opened: &Opened, id: &str, name: &str) -> Result<Value> {
     validate_name(name)?;
-    opened.mark_backup()?;
     room(opened, id, false)
         .await?
         .set_name(name.to_owned())
         .await
         .context("cannot rename vault")?;
-    opened
-        .settle()
-        .await
-        .map_err(|e| Error::partial(&e.to_string(), json!({"code":"MUTATION_PARTIAL","id":id})))?;
     Ok(json!({"id":id,"name":name}))
 }
 
@@ -174,42 +164,22 @@ pub async fn delete(opened: &Opened, id: &str) -> Result<Value> {
     Ok(json!({"id":id,"deleted":true}))
 }
 
-async fn verify_reader_key_safe(opened: &Opened, user_id: &str) -> Result<()> {
-    let keys = opened
-        .session
-        .request(
-            &opened.http,
-            Method::POST,
-            "/_matrix/client/v3/keys/query",
-            Some(&json!({"device_keys": { user_id: [] }})),
-        )
-        .await?;
-    let has_master = keys["master_keys"][user_id].is_object();
-    let self_signing_key_ids: Vec<&str> = keys["self_signing_keys"][user_id]["keys"]
-        .as_object()
-        .map(|map| {
-            map.keys()
-                .map(String::as_str)
-                .filter(|k| k.starts_with("ed25519:"))
-                .collect()
-        })
-        .unwrap_or_default();
-    let has_signed_device = keys["device_keys"][user_id]
-        .as_object()
-        .is_some_and(|devices| {
-            devices.values().any(|device| {
-                device["signatures"][user_id]
-                    .as_object()
-                    .is_some_and(|sigs| {
-                        self_signing_key_ids.iter().any(|key_id| {
-                            sigs.get(*key_id)
-                                .and_then(Value::as_str)
-                                .is_some_and(|sig| !sig.is_empty())
-                        })
-                    })
-            })
-        });
-    if !has_master || self_signing_key_ids.is_empty() || !has_signed_device {
+async fn verify_reader_key_safe(opened: &Opened, user: &UserId) -> Result<()> {
+    let enc = opened.client.encryption();
+    enc.request_user_identity(user)
+        .await
+        .context("cannot inspect reader encryption identity")?;
+    let has_identity = enc
+        .get_user_identity(user)
+        .await
+        .context("cannot inspect reader encryption identity")?
+        .is_some();
+    let devices = enc
+        .get_user_devices(user)
+        .await
+        .context("cannot inspect reader devices")?;
+    let has_signed_device = devices.devices().any(|d| d.is_cross_signed_by_owner());
+    if !has_identity || !has_signed_device {
         return Err(Error::new(
             "The reader must set up or unlock their Decryption Key Safe before sharing",
         ));
@@ -234,7 +204,7 @@ pub async fn share(opened: &Opened, id: &str, user_id: &str, role: &str) -> Resu
         .as_ref()
         .is_some_and(|m| matches!(m.membership().as_str(), "join" | "invite"));
     if needs_invite {
-        verify_reader_key_safe(opened, user_id).await?;
+        verify_reader_key_safe(opened, &user).await?;
     }
     if membership
         .as_ref()

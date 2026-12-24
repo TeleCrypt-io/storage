@@ -45,7 +45,8 @@ describe("uploadVaultFile 401 token refresh", () => {
       },
     };
 
-    const storage = new TeleCryptIOStorage(client as never);
+    const storage = new TeleCryptIOStorage(client as never, { persistentCryptoStore: false });
+    vi.spyOn(storage.keySafe, "requireReady").mockResolvedValue(undefined);
     vi.spyOn(storage as unknown as { refreshRoomState: () => Promise<void> }, "refreshRoomState").mockResolvedValue();
 
     const fetchMock = vi

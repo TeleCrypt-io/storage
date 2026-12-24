@@ -18,6 +18,7 @@ use std::time::Duration;
 pub struct Opened {
     pub client: Client,
     pub http: reqwest::Client,
+    pub media_http: reqwest::Client,
     pub session: Session,
     pub profile: Profile,
 }
@@ -32,6 +33,7 @@ impl Opened {
             return Err(Error::new("logout is incomplete; retry storage logout"));
         }
         let http = oidc::http()?;
+        let media_http = oidc::media_http()?;
         let mut session = Session::load(profile)?;
         if session.user_id.is_none() {
             return Err(Error::new(
@@ -92,6 +94,7 @@ impl Opened {
         let opened = Self {
             client,
             http,
+            media_http,
             session,
             profile: profile.clone(),
         };
@@ -145,7 +148,10 @@ pub struct LogoutProgress {
 }
 
 pub fn logout_guard(profile: &Profile, abandon: bool) -> Result<()> {
-    if !files::receipts(profile)?.is_empty() {
+    if files::receipts(profile)?
+        .iter()
+        .any(|r| r.outcome != "event-acknowledged-backup-pending")
+    {
         return Err(Error::new(
             "pending upload receipts remain; settle or clean up uploads before logout",
         ));
@@ -256,8 +262,12 @@ pub async fn prepare_logout(profile: &Profile, abandon: bool) -> Result<bool> {
     }
     if progress.is_none() && session.as_ref().unwrap().user_id.is_some() {
         let opened = Opened::open(profile).await?;
+        let has_backup_pending_receipts = files::receipts(profile)?
+            .iter()
+            .any(|r| r.outcome == "event-acknowledged-backup-pending");
         let must_settle = keysafe::local(profile)?.ready
-            || profile.read::<Value>("backup-pending.json")?.is_some();
+            || profile.read::<Value>("backup-pending.json")?.is_some()
+            || has_backup_pending_receipts;
         let result = if must_settle {
             opened.settle().await
         } else {

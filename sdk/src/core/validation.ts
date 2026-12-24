@@ -11,7 +11,7 @@ export const VAULT_PURPOSE_TYPE = UNSTABLE_MSC3088_PURPOSE.name;
 export const VAULT_PURPOSE_KEY = UNSTABLE_MSC3089_TREE_SUBTYPE.name;
 export const VAULT_ENABLED_KEY = UNSTABLE_MSC3088_ENABLED.name;
 
-const CONTROL_OR_BIDI_RE = /[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u;
+const CONTROL_OR_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u;
 
 /** Validates a vault display name (matches rust-cli vault::validate_name). */
 export function isValidName(value: unknown): value is string {
@@ -67,14 +67,17 @@ function readStateContent(room: StorageRoomLike | null | undefined, eventType: s
 /**
  * Matches rust-cli vault::is_vault 1-to-1:
  * - Joined room: m.room.encryption == m.megolm.v1.aes-sha2 AND purpose enabled == true.
- * - Invited room: m.room.encryption == m.megolm.v1.aes-sha2 AND (purpose enabled == true OR create.type == data_tree).
+ * - Invited room: m.room.encryption == m.megolm.v1.aes-sha2 AND (explicit purpose enabled == true,
+ *   or when no purpose event is present in stripped invite state, create.type == data_tree).
  */
 export function isStorageVaultRoom(room: StorageRoomLike | null | undefined): boolean {
   if (!room) return false;
   const enc = readStateContent(room, EventType.RoomEncryption, "");
   if (!isRecord(enc) || enc.algorithm !== STORAGE_ROOM_ENCRYPTION_ALGORITHM) return false;
   const purpose = readStateContent(room, VAULT_PURPOSE_TYPE, VAULT_PURPOSE_KEY);
-  if (isRecord(purpose) && purpose[VAULT_ENABLED_KEY] === true) return true;
+  if (purpose !== undefined) {
+    return isRecord(purpose) && purpose[VAULT_ENABLED_KEY] === true;
+  }
   if (room.getMyMembership?.() === "invite") {
     const create = readStateContent(room, EventType.RoomCreate, "");
     if (isRecord(create) && create[RoomCreateTypeField] === VAULT_PURPOSE_KEY) return true;
@@ -85,7 +88,9 @@ export function isStorageVaultRoom(room: StorageRoomLike | null | undefined): bo
 export function hasStorageVaultMarkersRoom(room: StorageRoomLike | null | undefined): boolean {
   if (!room) return false;
   const purpose = readStateContent(room, VAULT_PURPOSE_TYPE, VAULT_PURPOSE_KEY);
-  if (isRecord(purpose) && purpose[VAULT_ENABLED_KEY] === true) return true;
+  if (purpose !== undefined) {
+    return isRecord(purpose) && purpose[VAULT_ENABLED_KEY] === true;
+  }
   const create = readStateContent(room, EventType.RoomCreate, "");
   return isRecord(create) && create[RoomCreateTypeField] === VAULT_PURPOSE_KEY;
 }

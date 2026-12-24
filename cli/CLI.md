@@ -39,9 +39,10 @@ including its IDs. Reconcile that result before repeating a mutation.
 Recovery Keys use exactly one deliberate channel: a new private `--output` file,
 or the controlling terminal. They never enter stdout, including redirected stdout.
 Commands have bounded network requests and a command deadline (two minutes for
-storage work; longer for interactive authentication). Logout applies the two-minute
-limit separately to preparation and revocation. Both phases handle SIGINT and
-SIGTERM. Interruption retains pending local workflow state for reconciliation.
+ordinary storage commands; fifteen minutes for registration, login, and large
+file upload/download transfers). Logout applies the two-minute limit separately
+to preparation and revocation. Both phases handle SIGINT and SIGTERM.
+Interruption retains pending local workflow state for reconciliation.
 
 ## Registration
 
@@ -92,24 +93,27 @@ if that verification fails. An existing profile must be logged out before login.
 Opening Matrix reuses a token that remains valid for more than 120 seconds without
 discovery or token rotation. Within that window, refresh uses the persisted MAS
 token endpoint, checks the discovered authority still matches, and saves rotated
-tokens atomically. An explicit `M_UNKNOWN_TOKEN` retry forces refresh even when the
-saved expiry is still fresh. MAS refresh
-tokens are never sent to Matrix's legacy refresh endpoint. `whoami` returns
-`userId`, `deviceId`, `homeserver`, and `keySafe.state`.
+tokens atomically. In the legacy Matrix logout fallback without an OIDC revocation
+endpoint, an explicit `M_UNKNOWN_TOKEN` response forces refresh even when the saved
+expiry is still fresh. MAS refresh tokens are never sent to Matrix's legacy refresh
+endpoint. `whoami` returns `userId`, `deviceId`, `homeserver`, and `keySafe.state`.
 
-Logout refuses any pending upload receipt and protects an unconfirmed Recovery Key.
-Use `key-safe setup --output <new-file>` and `confirm-saved` first. The explicit
-`--abandon-unconfirmed-recovery-key` option permits abandoning that pending key;
-it does not bypass uploads or unsettled backups. Logout settles native key backup,
+Logout refuses any unacknowledged pending upload receipt and protects an unconfirmed
+Recovery Key. Use `key-safe setup --output <new-file>` and `confirm-saved` first.
+The explicit `--abandon-unconfirmed-recovery-key` option permits abandoning that
+pending key; it does not bypass unacknowledged uploads or unsettled backups. Logout
+settles native key backup (including any `event-acknowledged-backup-pending` receipts),
 stops the complete SDK runtime, then reloads the latest persisted session under the
 same profile lock. It revokes access and refresh tokens independently at the saved
 MAS revocation endpoint. Each confirmed revocation is saved for retries. Without
 that endpoint, it uses Matrix logout, refreshing and retrying an unknown token.
-Local state is removed only after confirmed remote logout. A private marker allows
+Only CLI-owned local state (`session.json`, `key-safe.json`, `backup-pending.json`,
+`logout.json`, `upload-*.json`, and `db/`) is removed after confirmed remote logout;
+unrelated user files in the profile directory are preserved. A private marker allows
 cleanup to resume without presenting revoked tokens. Once revocation has begun,
 retrying logout resumes the recorded work directly, without reopening the SDK or
-rechecking the initial upload and Recovery Key guards. The empty private profile
-and `.lock` remain available for reuse.
+rechecking the initial upload and Recovery Key guards. The private profile and
+`.lock` remain available for reuse.
 
 ## Decryption Key Safe
 
@@ -122,7 +126,9 @@ telecrypt-io storage key-safe restore [--key-stdin]
 All vault and file operations require a ready Safe. Login reports which step is
 needed. Setup uses native cross-signing, Recovery, Secret Storage, and Secure Backup.
 It saves the pending recovery key and its upstream metadata **before** publishing
-it; retrying setup resumes that same key. `--output` refuses any existing path.
+it; retrying setup resumes that same key. `--output` refuses any existing path on
+fresh setup and refuses mismatching files on resume (accepting an already-matching
+private file when resuming the same pending key).
 Keep the key outside this computer/profile, then explicitly confirm it is saved.
 Confirmation verifies recovery and backup before removing the pending local copy.
 
@@ -206,7 +212,8 @@ absence releases the receipt automatically and returns the upload error. Failed 
 unconfirmed cleanup retains the receipt for retry.
 
 List folds same-sender `m.replace` metadata events into the original file ID, ignores
-redacted originals/replacements, and rejects undecryptable history. Rename publishes
+redacted originals/replacements, and skips undecryptable events (whereas `vault delete`
+rejects undecryptable history before allowing deletion). Rename publishes
 encrypted replacement metadata with the same EncryptedFile and a new filename; it
 does not upload another copy. Plaintext attachments are excluded from vault contents.
 For originals and replacements, the virtual name comes from `io.telecrypt.path`,

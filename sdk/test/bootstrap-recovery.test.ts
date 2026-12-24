@@ -51,7 +51,7 @@ describe("crypto bootstrap", () => {
       stopClient: vi.fn(),
     };
 
-    const storage = await bootstrap(client, { ...bootstrapOptions(), startClient: false });
+    const storage = await bootstrap(client, bootstrapOptions());
     expect(client.startClient).not.toHaveBeenCalled();
     expect(setDeviceIsolationMode).toHaveBeenCalledWith(expect.any(OnlySignedDevicesIsolationMode));
     expect(checkKeyBackupAndEnable).toHaveBeenCalledTimes(1);
@@ -71,7 +71,7 @@ describe("crypto bootstrap", () => {
       stopClient: vi.fn(),
     };
 
-    await expect(bootstrap(client, bootstrapOptions())).rejects.toThrow("initial sync failed");
+    await expect(bootstrap(client, { ...bootstrapOptions(), startClient: true })).rejects.toThrow("initial sync failed");
     expect(client.stopClient).toHaveBeenCalledTimes(1);
   });
 
@@ -84,7 +84,7 @@ describe("crypto bootstrap", () => {
         startClient: vi.fn().mockReturnValue(new Promise<void>(() => {})),
         stopClient: vi.fn(),
       };
-      const pending = bootstrap(client, bootstrapOptions());
+      const pending = bootstrap(client, { ...bootstrapOptions(), startClient: true });
       const assertion = expect(pending).rejects.toThrow("client start timeout");
       await vi.advanceTimersByTimeAsync(5);
       await assertion;
@@ -102,7 +102,7 @@ describe("crypto bootstrap", () => {
       startClient: vi.fn().mockReturnValue(new Promise<void>(() => {})),
       stopClient: vi.fn(),
     };
-    const pending = bootstrap(client, { ...bootstrapOptions(), signal: controller.signal });
+    const pending = bootstrap(client, { ...bootstrapOptions(), startClient: true, signal: controller.signal });
     controller.abort();
     await expect(pending).rejects.toThrow("storage bootstrap cancelled");
     expect(client.stopClient).toHaveBeenCalledTimes(1);
@@ -119,7 +119,7 @@ describe("crypto bootstrap", () => {
       stopClient: vi.fn(),
     };
 
-    await expect(bootstrap(client, bootstrapOptions())).rejects.toThrow("sync timeout");
+    await expect(bootstrap(client, { ...bootstrapOptions(), startClient: true })).rejects.toThrow("sync timeout");
     expect(client.stopClient).toHaveBeenCalledTimes(1);
     expect(client.removeListener).toHaveBeenCalledTimes(1);
   });

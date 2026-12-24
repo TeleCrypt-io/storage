@@ -2,8 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import { EventType, MatrixEvent, MsgType, type MatrixClient } from "matrix-js-sdk";
 import { EventShieldReason } from "matrix-js-sdk/lib/crypto-api/index.js";
 import { TeleCryptIOStorage } from "../src/TeleCryptIOStorage.js";
-import { deleteFile, listFiles, shareVault } from "../src/core/operations.js";
+import { deleteFile, deleteVault, listFiles, reconcileUploadReceipt, shareVault } from "../src/core/operations.js";
 import {
+  isStorageVaultRoom,
   STORAGE_ROOM_ENCRYPTION_ALGORITHM,
   VAULT_ENABLED_KEY,
   VAULT_PURPOSE_KEY,
@@ -227,9 +228,13 @@ describe("single-room vault timeline folding & deletion", () => {
     expect(redactedCalls[1]).toContain(encodeURIComponent("$rename1"));
   });
 
-  it("creates vaults with the exact rust-cli room creation contract", async () => {
+  it("creates vaults with the exact rust-cli room creation contract and requires Key Safe readiness", async () => {
     const { client, authedRequest, room } = makeMockClient({});
     const storage = new TeleCryptIOStorage(client, { persistentCryptoStore: false });
+    vi.spyOn(storage.keySafe, "requireReady").mockRejectedValueOnce(new Error("Set up or unlock the Decryption Key Safe"));
+    await expect(storage.createVaultRoom("Work Vault")).rejects.toThrow(/Decryption Key Safe/i);
+
+    vi.spyOn(storage.keySafe, "requireReady").mockResolvedValue(undefined);
     const created = await storage.createVaultRoom("Work Vault");
     expect(created).toEqual({ id: room.roomId, name: "Work Vault" });
     const createCall = authedRequest.mock.calls.find(([m, p]) => m === "POST" && p === "/createRoom");
@@ -237,6 +242,131 @@ describe("single-room vault timeline folding & deletion", () => {
     const body = createCall?.[3] as Record<string, unknown>;
     expect(body.name).toBe("Work Vault");
     expect(body.creation_content).toEqual({ type: VAULT_PURPOSE_KEY });
+  });
+
+  it("refuses deleteVault when history contains undecryptable events or files after an empty pagination page", async () => {
+    const fileObj = { url: "mxc://stage.telecrypt.io/ABCDEFGHIJKLMNOPQRSTUVWX", v: "v2", key: {}, iv: "iv", hashes: { sha256: "h" } };
+    const { client, authedRequest, room } = makeMockClient({});
+    let pageCalls = 0;
+    authedRequest.mockImplementation(async (method: string, path: string, query?: Record<string, string>) => {
+      if (method === "GET" && path.includes("/messages")) {
+        pageCalls++;
+        if (!query?.from) return { chunk: [], end: "tok-2" };
+        return {
+          chunk: [
+            {
+              event_id: "$late_file",
+              sender: "@alice:stage.telecrypt.io",
+              type: EventType.RoomMessageEncrypted,
+              _decrypted: {
+                type: EventType.RoomMessage,
+                content: { msgtype: MsgType.File, body: "late.txt", "io.telecrypt.path": "late.txt", file: fileObj },
+              },
+            },
+          ],
+          end: undefined,
+        };
+      }
+      return {};
+    });
+    const storage = new TeleCryptIOStorage(client, { persistentCryptoStore: false });
+    vi.spyOn(storage.keySafe, "requireReady").mockResolvedValue(undefined);
+
+    await expect(deleteVault(storage, room.roomId)).rejects.toThrow(/nonempty/i);
+    expect(pageCalls).toBe(2);
+
+    // Undecryptable event must also refuse deleteVault.
+    authedRequest.mockImplementation(async (method: string, path: string) => {
+      if (method === "GET" && path.includes("/messages")) {
+        return {
+          chunk: [{ event_id: "$undec", sender: "@alice:stage.telecrypt.io", type: EventType.RoomMessageEncrypted }],
+          end: undefined,
+        };
+      }
+      return {};
+    });
+    (client as unknown as { getEventMapper: () => unknown }).getEventMapper = () => (raw: Record<string, unknown>) => ({
+      getId: () => raw.event_id,
+      getSender: () => raw.sender,
+      getType: () => raw.type,
+      getContent: () => ({}),
+      getTs: () => 1000,
+      isDecryptionFailure: () => true,
+      isRedacted: () => false,
+    });
+    await expect(deleteVault(storage, room.roomId)).rejects.toThrow(/undecryptable/i);
+  });
+
+  it("reports MutationPartialError when rename-replacement redaction fails during deleteFile", async () => {
+    const fileObj = { url: "mxc://stage.telecrypt.io/ABCDEFGHIJKLMNOPQRSTUVWX", v: "v2", key: {}, iv: "iv", hashes: { sha256: "h" } };
+    const { client, authedRequest, room } = makeMockClient({
+      messages: [
+        {
+          event_id: "$f1",
+          sender: "@alice:stage.telecrypt.io",
+          type: EventType.RoomMessageEncrypted,
+          _decrypted: { type: EventType.RoomMessage, content: { msgtype: MsgType.File, body: "a.txt", "io.telecrypt.path": "a.txt", file: fileObj } },
+        },
+        {
+          event_id: "$r1",
+          sender: "@alice:stage.telecrypt.io",
+          type: EventType.RoomMessageEncrypted,
+          _decrypted: {
+            type: EventType.RoomMessage,
+            content: {
+              "m.relates_to": { rel_type: "m.replace", event_id: "$f1" },
+              "m.new_content": { msgtype: MsgType.File, body: "b.txt", "io.telecrypt.path": "b.txt", file: fileObj },
+            },
+          },
+        },
+      ],
+    });
+    const baseImpl = authedRequest.getMockImplementation()!;
+    authedRequest.mockImplementation(async (method: string, path: string, ...rest: unknown[]) => {
+      if (method === "PUT" && path.includes(encodeURIComponent("$r1"))) {
+        throw new Error("rename redaction failed");
+      }
+      return (baseImpl as (...args: unknown[]) => Promise<unknown>)(method, path, ...rest);
+    });
+    const storage = new TeleCryptIOStorage(client, { persistentCryptoStore: false });
+    vi.spyOn(storage.keySafe, "requireReady").mockResolvedValue(undefined);
+    await expect(deleteFile(storage, room.roomId, "$f1")).rejects.toThrow(/partial completion/i);
+  });
+
+  it("reconciles an uncertain upload receipt by transactionId and honors explicit disabled invite purpose", async () => {
+    const { client, room } = makeMockClient({
+      messages: [
+        {
+          event_id: "$committed1",
+          sender: "@alice:stage.telecrypt.io",
+          type: EventType.RoomMessageEncrypted,
+          unsigned: { transaction_id: "txn-abc" },
+        },
+      ],
+    });
+    const storage = new TeleCryptIOStorage(client, { persistentCryptoStore: false });
+    vi.spyOn(storage.keySafe, "requireReady").mockResolvedValue(undefined);
+    const reconciled = await reconcileUploadReceipt(storage, {
+      treeId: room.roomId,
+      mediaId: "mxc://stage.telecrypt.io/ABCDEFGHIJKLMNOPQRSTUVWX",
+      transactionId: "txn-abc",
+      status: "uncertain",
+    });
+    expect(reconciled).toMatchObject({ fileId: "$committed1", status: "backup-pending" });
+
+    // Disabled vault invite with explicit purpose enabled: false must NOT be classified as a vault.
+    const disabledInvite = {
+      getMyMembership: () => "invite",
+      currentState: {
+        getStateEvents: (type: string, key = "") => {
+          if (type === EventType.RoomEncryption && key === "") return { getContent: () => ({ algorithm: STORAGE_ROOM_ENCRYPTION_ALGORITHM }) };
+          if (type === VAULT_PURPOSE_TYPE && key === VAULT_PURPOSE_KEY) return { getContent: () => ({ [VAULT_ENABLED_KEY]: false }) };
+          if (type === EventType.RoomCreate && key === "") return { getContent: () => ({ type: VAULT_PURPOSE_KEY }) };
+          return null;
+        },
+      },
+    };
+    expect(isStorageVaultRoom(disabledInvite)).toBe(false);
   });
 
   it("rejects deleteFile BEFORE touching physical media when caller lacks redaction permission", async () => {

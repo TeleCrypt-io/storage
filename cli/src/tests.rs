@@ -108,14 +108,14 @@ fn profile_modes_symlinks_and_atomic_writes() {
 #[test]
 fn ownership_refusal() {
     let (_tmp, profile) = profile();
-    profile.write("private.json", &json!({})).unwrap();
+    profile.write("session.json", &json!({})).unwrap();
     // /root has exact private directory mode but belongs to another UID on
     // an unprivileged Linux runner, exercising ownership independently of mode.
     let uid = unsafe { libc::geteuid() };
     if uid == 0 {
         use std::ffi::CString;
         let path =
-            CString::new(profile.path("private.json").as_os_str().as_encoded_bytes()).unwrap();
+            CString::new(profile.path("session.json").as_os_str().as_encoded_bytes()).unwrap();
         assert_eq!(unsafe { libc::chown(path.as_ptr(), 1, 1) }, 0);
         assert!(profile.validate_tree().is_err());
         assert_eq!(unsafe { libc::chown(path.as_ptr(), 0, 0) }, 0);
@@ -126,6 +126,36 @@ fn ownership_refusal() {
         assert_eq!(metadata.mode() & 0o777, 0o700);
         assert!(crate::profile::private_metadata(root, true).is_err());
     }
+}
+
+#[test]
+fn clear_after_logout_preserves_unrelated_user_files() {
+    let (_tmp, profile) = profile();
+    profile.write("session.json", &json!({"a":1})).unwrap();
+    profile
+        .write("key-safe.json", &json!({"ready":true}))
+        .unwrap();
+    profile
+        .write("backup-pending.json", &json!({"pending":true}))
+        .unwrap();
+    profile
+        .write("upload-123.json", &json!({"name":"upload-123.json"}))
+        .unwrap();
+    profile::private_dir(&profile.path("db")).unwrap();
+    let recovery = profile.path("recovery-key.txt");
+    profile::new_private_file(&recovery, b"EsTT user recovery key\n").unwrap();
+    let notes = profile.path("my-notes.txt");
+    fs::write(&notes, b"keep me").unwrap();
+
+    profile.clear_after_logout().unwrap();
+
+    assert!(!profile.path("session.json").exists());
+    assert!(!profile.path("key-safe.json").exists());
+    assert!(!profile.path("backup-pending.json").exists());
+    assert!(!profile.path("upload-123.json").exists());
+    assert!(!profile.path("db").exists());
+    assert_eq!(fs::read(&recovery).unwrap(), b"EsTT user recovery key\n");
+    assert_eq!(fs::read(&notes).unwrap(), b"keep me");
 }
 
 #[test]
@@ -217,6 +247,8 @@ fn recovery_logout_guard_and_receipt_lifecycle() {
     assert_eq!(files::receipts(&profile).unwrap().len(), 1);
     receipt.outcome = "event-acknowledged-backup-pending".into();
     profile.write(&receipt.name, &receipt).unwrap();
+    // Backup-pending receipts must not deadlock logout_guard (prepare_logout settles them).
+    assert!(session::logout_guard(&profile, true).is_ok());
     files::settled_receipts(&profile).unwrap();
     assert!(files::receipts(&profile).unwrap().is_empty());
 }
@@ -816,6 +848,7 @@ async fn sdk_fixture() -> (tempfile::TempDir, MockServer, Opened) {
     let opened = Opened {
         client,
         http: oidc::http().unwrap(),
+        media_http: oidc::media_http().unwrap(),
         session: s,
         profile,
     };
@@ -922,6 +955,7 @@ async fn native_sqlite_encrypted_room_file_lifecycle() {
     let opened = Opened {
         client,
         http: oidc::http().unwrap(),
+        media_http: oidc::media_http().unwrap(),
         session: saved_session,
         profile: saved_profile,
     };
@@ -1326,6 +1360,7 @@ async fn native_key_safe_setup_resume_confirm_and_restore() {
     let fresh = Opened {
         client,
         http: oidc::http().unwrap(),
+        media_http: oidc::media_http().unwrap(),
         session: new_session,
         profile: fresh_profile,
     };
@@ -1366,10 +1401,10 @@ async fn cleanup_failure_retains_remote_logout_marker_without_reusing_tokens() {
         )
         .unwrap();
     profile
-        .write("private.json", &json!({"token":"do-not-output"}))
+        .write("session.json", &json!({"token":"do-not-output"}))
         .unwrap();
     fs::set_permissions(
-        profile.path("private.json"),
+        profile.path("session.json"),
         fs::Permissions::from_mode(0o644),
     )
     .unwrap();
@@ -1380,7 +1415,7 @@ async fn cleanup_failure_retains_remote_logout_marker_without_reusing_tokens() {
             .unwrap()
     );
     fs::set_permissions(
-        profile.path("private.json"),
+        profile.path("session.json"),
         fs::Permissions::from_mode(0o600),
     )
     .unwrap();
@@ -1410,7 +1445,10 @@ async fn pkce_browser_login_checks_state_and_exchanges_verifier() {
         assert_eq!(fields["grant_type"],"authorization_code");
         assert_eq!(fields["code"],"authorization-code");
         assert_eq!(fields["client_id"],"browser-client");
-        let challenge = oauth2::PkceCodeChallenge::from_code_verifier_sha256(&oauth2::PkceCodeVerifier::new(fields["code_verifier"].clone()));
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(sha2::Sha256::digest(fields["code_verifier"].as_bytes()));
         assert_eq!(challenge.as_str(),auth.lock().unwrap()["code_challenge"]);
         assert_eq!(fields["redirect_uri"],auth.lock().unwrap()["redirect_uri"]);
         ResponseTemplate::new(200).set_body_json(json!({"access_token":"browser-access","refresh_token":"browser-refresh","token_type":"Bearer"}))
@@ -1571,6 +1609,7 @@ async fn single_room_vault_creation_invites_roles_and_empty_deletion() {
         .await
         .is_err()
     );
+    // Forged non-cryptographic signature string MUST be rejected by native verification.
     Mock::given(method("POST"))
         .and(path("/_matrix/client/v3/keys/query"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -1578,6 +1617,70 @@ async fn single_room_vault_creation_invites_roles_and_empty_deletion() {
             "self_signing_keys": {"@bob:example.test": {"keys": {"ed25519:SSK": "s"}}},
             "device_keys": {"@bob:example.test": {"BOBDEV": {"signatures": {"@bob:example.test": {"ed25519:SSK": "sig"}}}}},
             "user_signing_keys": {},
+            "failures": {}
+        })))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    assert!(
+        vault::share(
+            &opened,
+            "!vault:example.test",
+            "@bob:example.test",
+            "viewer"
+        )
+        .await
+        .is_err()
+    );
+
+    // Build a real cryptographically cross-signed Bob identity and device using matrix-sdk-crypto.
+    let bob_uid = matrix_sdk::ruma::UserId::parse("@bob:example.test").unwrap();
+    let bob_machine = matrix_sdk_crypto::OlmMachine::new(&bob_uid, "BOBDEV".into()).await;
+    let mut bob_device_keys = Value::Null;
+    for req in bob_machine.outgoing_requests().await.unwrap() {
+        if let matrix_sdk_crypto::types::requests::AnyOutgoingRequest::KeysUpload(upload) =
+            req.request()
+            && let Some(dk) = &upload.device_keys
+        {
+            bob_device_keys = serde_json::to_value(dk).unwrap();
+        }
+    }
+    let bootstrap = bob_machine.bootstrap_cross_signing(true).await.unwrap();
+    let signing_req = &bootstrap.upload_signing_keys_req;
+    let sig_req = &bootstrap.upload_signatures_req;
+    let master_key = serde_json::to_value(&signing_req.master_key).unwrap();
+    let self_signing_key = serde_json::to_value(&signing_req.self_signing_key).unwrap();
+    let user_signing_key = serde_json::to_value(&signing_req.user_signing_key).unwrap();
+    let sig_body: Value = serde_json::to_value(&sig_req.signed_keys).unwrap();
+    if let (Some(sigs), Some(dk_obj)) = (
+        sig_body["@bob:example.test"]["BOBDEV"]["signatures"].as_object(),
+        bob_device_keys.as_object_mut(),
+    ) {
+        let dest = dk_obj
+            .entry("signatures")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .unwrap();
+        for (signer, map) in sigs {
+            let target = dest
+                .entry(signer.clone())
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .unwrap();
+            if let Some(map_obj) = map.as_object() {
+                for (k, v) in map_obj {
+                    target.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/keys/query"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "master_keys": {"@bob:example.test": master_key},
+            "self_signing_keys": {"@bob:example.test": self_signing_key},
+            "user_signing_keys": {"@bob:example.test": user_signing_key},
+            "device_keys": {"@bob:example.test": {"BOBDEV": bob_device_keys}},
             "failures": {}
         })))
         .with_priority(1)
@@ -1681,7 +1784,10 @@ async fn committed_upload_retains_receipt_until_key_backup_recovers() {
         "event-acknowledged-backup-pending"
     );
     assert_eq!(error.details["uploadReceipt"]["eventId"], "$sent0");
-    assert!(session::logout_guard(&opened.profile, true).is_err());
+    // Backup-pending receipts must not deadlock logout_guard; settlement retries backup and fails while backup is down.
+    assert!(session::logout_guard(&opened.profile, true).is_ok());
+    assert!(opened.settle().await.is_err());
+    assert_eq!(files::receipts(&opened.profile).unwrap().len(), 1);
     assert!(
         opened
             .profile

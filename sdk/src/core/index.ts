@@ -14,7 +14,7 @@ export {
   validatePath,
 } from "./validation.js";
 
-export type { UploadReceipt, UploadReceiptWriter, VaultFileEntry } from "../TeleCryptIOStorage.js";
+export type { UploadReceipt, UploadReceiptStatus, UploadReceiptWriter, VaultFileEntry } from "../TeleCryptIOStorage.js";
 
 export * from "./keyBackup.js";
 export { formatDiagnosticError, sanitizeDiagnosticError, sanitizeDiagnosticText } from "./diagnostics.js";

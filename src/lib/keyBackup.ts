@@ -12,6 +12,20 @@ interface PendingBackup {
 const pending = new WeakMap<TeleCryptIOStorage, PendingBackup>();
 const targetKey = backupTargetKey;
 
+function parseTargets(raw: string | null): Target[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is Target =>
+        Boolean(item) && typeof item === "object" && typeof (item as Target).treeId === "string",
+    );
+  } catch {
+    return [];
+  }
+}
+
 function state(storage: TeleCryptIOStorage): PendingBackup {
   const existing = pending.get(storage);
   if (existing) return existing;
@@ -19,11 +33,21 @@ function state(storage: TeleCryptIOStorage): PendingBackup {
   const key = `telecrypt-io-ui:pending-key-backups:${JSON.stringify([
     client.getHomeserverUrl(), client.getUserId(), client.getDeviceId(),
   ])}`;
-  const targets: Target[] = JSON.parse(localStorage.getItem(key) ?? sessionStorage.getItem(key) ?? "[]");
+  const targets = parseTargets(localStorage.getItem(key) ?? sessionStorage.getItem(key));
   const recovered = new Map(targets.map((target) => [targetKey(target), target]));
-  for (const receipt of loadPendingUploads({ homeserver: client.getHomeserverUrl(), userId: client.getUserId()! })) if (receipt.fileId) {
-    const target = { ...receipt, metadataEventId: receipt.metadataEventId ?? receipt.fileId };
-    recovered.set(targetKey(target), { ...recovered.get(targetKey(target)), ...target });
+  try {
+    const homeserver = client.getHomeserverUrl?.();
+    const userId = client.getUserId?.();
+    if (homeserver && userId) {
+      for (const receipt of loadPendingUploads({ homeserver, userId })) {
+        if (receipt.fileId) {
+          const target = { ...receipt, metadataEventId: receipt.metadataEventId ?? receipt.fileId };
+          recovered.set(targetKey(target), { ...recovered.get(targetKey(target)), ...target });
+        }
+      }
+    }
+  } catch {
+    // Corrupt upload receipts are surfaced by FileManager; never crash backup state boot.
   }
   const value: PendingBackup = {
     key, targets: recovered,
@@ -42,6 +66,26 @@ function state(storage: TeleCryptIOStorage): PendingBackup {
 
 export function startBackupTracking(storage: TeleCryptIOStorage): void {
   state(storage);
+}
+
+export function getPendingBackups(storage: TeleCryptIOStorage): Target[] {
+  return [...state(storage).targets.values()];
+}
+
+export function trackPendingBackup(storage: TeleCryptIOStorage, target: Target): void {
+  const value = state(storage);
+  persistTargets(storage, value, [target], false);
+}
+
+export async function retryPendingBackups(storage: TeleCryptIOStorage, signal?: AbortSignal): Promise<void> {
+  const value = state(storage);
+  if (!value.targets.size) return;
+  await settleBackupTargets(
+    storage,
+    [...value.targets.values()],
+    (targets, settled) => persistTargets(storage, value, targets, settled),
+    signal,
+  );
 }
 
 function persist(value: PendingBackup) {
@@ -91,8 +135,6 @@ export async function settleKeyBackupBeforeLogout(storage: TeleCryptIOStorage): 
   value.closing = true;
   try {
     await Promise.allSettled([...value.writes]);
-    // A restored browser session can expose Log out before its first room
-    // sync has populated the local store needed by backup verification.
     if (value.targets.size) await storage.startSync();
     await settleBackupTargets(storage, [...value.targets.values()], (targets, settled) => persistTargets(storage, value, targets, settled));
   } catch (cause) {

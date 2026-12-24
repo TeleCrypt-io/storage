@@ -37,7 +37,8 @@ async function fixture(mediaAfterRefresh?: () => Response) {
     fetchFn: transport,
   });
   vi.spyOn(client, "getCrypto").mockReturnValue({ setDeviceIsolationMode: vi.fn() } as never);
-  const storage = new TeleCryptIOStorage(client);
+  const storage = new TeleCryptIOStorage(client, { persistentCryptoStore: false });
+  vi.spyOn(storage.keySafe, "requireReady").mockResolvedValue(undefined);
   const entry: VaultFileEntry = {
     id: "$file",
     roomId: "!vault:example.test",

@@ -133,8 +133,15 @@ impl Profile {
         self.dir.join(name)
     }
 
+    fn is_owned_file(name: &str) -> bool {
+        matches!(
+            name,
+            "session.json" | "key-safe.json" | "backup-pending.json" | "logout.json" | ".lock"
+        ) || (name.starts_with("upload-") && name.ends_with(".json"))
+    }
+
     pub fn validate_tree(&self) -> Result<()> {
-        fn check(dir: &Path) -> Result<()> {
+        fn check_dir_recursive(dir: &Path) -> Result<()> {
             private_metadata(dir, true)?;
             for entry in fs::read_dir(dir).context("cannot inspect profile directory")? {
                 let entry = entry.context("cannot inspect profile entry")?;
@@ -146,14 +153,30 @@ impl Profile {
                     Err(_) => return Err(Error::new("cannot inspect profile entry")),
                 };
                 if m.is_dir() {
-                    check(&entry.path())?;
+                    check_dir_recursive(&entry.path())?;
                 } else {
                     check_metadata(&m, false)?;
                 }
             }
             Ok(())
         }
-        check(&self.dir)
+        private_metadata(&self.dir, true)?;
+        for entry in fs::read_dir(&self.dir).context("cannot inspect profile directory")? {
+            let entry = entry.context("cannot inspect profile entry")?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name == "db" {
+                check_dir_recursive(&entry.path())?;
+            } else if Self::is_owned_file(&name) {
+                match fs::symlink_metadata(entry.path()) {
+                    Ok(m) => check_metadata(&m, false)?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => return Err(Error::new("cannot inspect profile entry")),
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn read<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
@@ -209,22 +232,27 @@ impl Profile {
 
     pub fn clear_after_logout(&self) -> Result<()> {
         self.validate_tree()?;
+        for name in ["session.json", "key-safe.json", "backup-pending.json"] {
+            let path = self.path(name);
+            if fs::symlink_metadata(&path).is_ok() {
+                fs::remove_file(path)
+                    .context("remote logout succeeded; local cleanup failed; retry logout")?;
+            }
+        }
         for entry in fs::read_dir(&self.dir).context("cannot read profile for cleanup")? {
             let entry = entry.context("cannot inspect profile for cleanup")?;
-            if entry.file_name() == ".lock" || entry.file_name() == "logout.json" {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
-            }
-            if entry
-                .file_type()
-                .context("cannot inspect profile entry")?
-                .is_dir()
-            {
-                fs::remove_dir_all(entry.path())
-                    .context("remote logout succeeded; local cleanup failed; retry logout")?;
-            } else {
+            };
+            if name.starts_with("upload-") && name.ends_with(".json") {
                 fs::remove_file(entry.path())
                     .context("remote logout succeeded; local cleanup failed; retry logout")?;
             }
+        }
+        let db = self.path("db");
+        if fs::symlink_metadata(&db).is_ok() {
+            fs::remove_dir_all(db)
+                .context("remote logout succeeded; local cleanup failed; retry logout")?;
         }
         sync_dir(&self.dir)?;
         self.remove("logout.json")

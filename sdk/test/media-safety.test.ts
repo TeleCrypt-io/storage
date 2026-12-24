@@ -41,6 +41,12 @@ function mediaClient(extra: Record<string, unknown> = {}) {
   };
 }
 
+function readyStorage(client: unknown): TeleCryptIOStorage {
+  const storage = new TeleCryptIOStorage(client as never, { persistentCryptoStore: false });
+  vi.spyOn(storage.keySafe, "requireReady").mockResolvedValue(undefined);
+  return storage;
+}
+
 afterEach(() => {
   vi.clearAllMocks();
   vi.unstubAllGlobals();
@@ -124,7 +130,7 @@ describe("media safety bounds", () => {
       },
     });
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 200 })));
-    const storage = new TeleCryptIOStorage(client as never);
+    const storage = readyStorage(client);
 
     const result = await storage.uploadVaultFile(
       vaultId,
@@ -169,7 +175,7 @@ describe("media safety bounds", () => {
       ),
     );
 
-    await expect(new TeleCryptIOStorage(client as never).downloadVaultFile(fileEntry())).rejects.toBeInstanceOf(
+    await expect(readyStorage(client).downloadVaultFile(fileEntry())).rejects.toBeInstanceOf(
       FileTooLargeError,
     );
   });
@@ -186,7 +192,7 @@ describe("media safety bounds", () => {
       }),
     );
 
-    await expect(new TeleCryptIOStorage(client as never).downloadVaultFile(fileEntry())).rejects.toThrow(
+    await expect(readyStorage(client).downloadVaultFile(fileEntry())).rejects.toThrow(
       "media download failed",
     );
   });
@@ -200,7 +206,7 @@ describe("media safety bounds", () => {
       }),
     );
     vi.stubGlobal("fetch", request);
-    const storage = new TeleCryptIOStorage(client as never);
+    const storage = readyStorage(client);
     await expect(storage.downloadVaultFile(fileEntry())).rejects.toMatchObject({
       cause: { message: "media download exceeded redirect limit" },
     });
@@ -216,7 +222,7 @@ describe("media safety bounds", () => {
     vi.stubGlobal("fetch", fetchMock);
     const client = mediaClient();
 
-    await expect(new TeleCryptIOStorage(client as never).downloadVaultFile(fileEntry())).rejects.toThrow(
+    await expect(readyStorage(client).downloadVaultFile(fileEntry())).rejects.toThrow(
       "media download failed",
     );
     expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({
@@ -231,7 +237,7 @@ describe("media safety bounds", () => {
       const fetchMock = vi.fn(() => new Promise<Response>(() => undefined));
       vi.stubGlobal("fetch", fetchMock);
       const client = mediaClient();
-      const pending = new TeleCryptIOStorage(client as never).downloadVaultFile(fileEntry());
+      const pending = readyStorage(client).downloadVaultFile(fileEntry());
       await vi.advanceTimersByTimeAsync(0);
       const assertion = expect(pending).rejects.toThrow("media download timed out");
       await vi.advanceTimersByTimeAsync(30_000);
@@ -259,7 +265,7 @@ describe("media safety bounds", () => {
     );
 
     await expect(
-      new TeleCryptIOStorage(client as never).downloadVaultFile(fileEntry({ size: 2 })),
+      readyStorage(client).downloadVaultFile(fileEntry({ size: 2 })),
     ).rejects.toThrow("media metadata size does not match decrypted file");
   });
 

@@ -1,11 +1,7 @@
+import type { UploadReceipt } from "@telecrypt-io/storage";
 import type { Session } from "./session";
 
-export interface PendingUpload {
-  treeId: string;
-  mediaId: string;
-  fileId?: string;
-  metadataEventId?: string;
-}
+export type PendingUpload = UploadReceipt;
 
 type Account = Pick<Session, "homeserver" | "userId">;
 
@@ -17,16 +13,28 @@ export function samePendingUpload(a: PendingUpload, b: PendingUpload): boolean {
   return a.treeId === b.treeId && a.mediaId === b.mediaId && a.fileId === b.fileId;
 }
 
+/** True only for unacknowledged or uncertain uploads that have not committed a file event. */
+export function isCleanupPendingUpload(item: PendingUpload): boolean {
+  return !item.fileId && item.status !== "backup-pending";
+}
+
 export function loadPendingUploads(account: Account): PendingUpload[] {
   const raw = window.localStorage.getItem(storageKey(account));
   if (raw === null) return [];
-  const parsed: unknown = JSON.parse(raw);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("Stored upload cleanup details are invalid");
+  }
   if (!Array.isArray(parsed) || !parsed.every((item: unknown) => {
     if (!item || typeof item !== "object") return false;
     const target = item as Partial<PendingUpload>;
     return typeof target.treeId === "string" && target.treeId.length > 0 &&
       typeof target.mediaId === "string" && target.mediaId.length > 0 &&
-      (target.fileId === undefined || typeof target.fileId === "string");
+      (target.fileId === undefined || typeof target.fileId === "string") &&
+      (target.transactionId === undefined || typeof target.transactionId === "string") &&
+      (target.status === undefined || target.status === "uploading" || target.status === "uncertain" || target.status === "backup-pending");
   })) throw new Error("Stored upload cleanup details are invalid");
   return parsed as PendingUpload[];
 }

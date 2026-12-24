@@ -64,6 +64,40 @@ pub async fn delete(client: &Client, session: &Session, media: &str) -> Result<(
     }
 }
 
+pub async fn upload(
+    client: &Client,
+    session: &Session,
+    mxc_uri: &str,
+    ciphertext: Vec<u8>,
+) -> Result<()> {
+    let uri: &matrix_sdk::ruma::MxcUri = mxc_uri.into();
+    let (server, id) = uri.parts().context("invalid preallocated media URI")?;
+    let path = format!("/_matrix/media/v3/upload/{server}/{id}");
+    let url = oidc::endpoint(&session.homeserver)?
+        .join(&path)
+        .context("invalid media upload URL")?;
+    let response = client
+        .put(url)
+        .bearer_auth(&session.access_token)
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .body(ciphertext)
+        .send()
+        .await
+        .context("media upload failed")?;
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let data: serde_json::Value = response.json().await.unwrap_or_default();
+        if status == 413 || data["errcode"].as_str() == Some("M_TOO_LARGE") {
+            return Err(Error::code(
+                "media upload failed (HTTP 413, M_TOO_LARGE)",
+                "M_TOO_LARGE",
+            ));
+        }
+        return Err(Error::new(format!("media upload failed (HTTP {status})")));
+    }
+    Ok(())
+}
+
 pub async fn download(
     client: &Client,
     session: &Session,

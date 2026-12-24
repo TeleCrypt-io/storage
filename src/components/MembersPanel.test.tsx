@@ -78,7 +78,7 @@ describe("MembersPanel access state", () => {
     expect(screen.getByTestId("member-item")).toHaveAttribute("data-user-id", "@bob:localhost:8008");
 
     await act(async () => {
-      matrixEvents.emit("sync", "SYNCING");
+      matrixEvents.emit("RoomState.events", { getRoomId: () => "!vault:localhost" });
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -214,7 +214,7 @@ describe("MembersPanel access state", () => {
     fireEvent.click(screen.getByTestId("share-submit"));
     await act(async () => vi.advanceTimersByTimeAsync(0));
     expect(screen.getByTestId("members-error")).toHaveTextContent("Invite may have completed");
-    await act(async () => matrixEvents.emit("sync", "SYNCING"));
+    await act(async () => matrixEvents.emit("RoomState.events", { getRoomId: () => "!vault:localhost" }));
     expect(screen.getByTestId("members-error")).toHaveTextContent("Invite may have completed");
   });
 

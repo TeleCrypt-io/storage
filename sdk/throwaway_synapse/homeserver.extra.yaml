@@ -16,7 +16,7 @@
 # can classify single-room storage vaults before joining.
 room_prejoin_state:
   additional_event_types:
-    - org.matrix.msc3088.purpose
+    - [org.matrix.msc3088.purpose, org.matrix.msc3089.data_tree]
 
 # Account provisioning remains MAS-owned. Synapse assigns the supported native
 # user type when it provisions each new local test account.

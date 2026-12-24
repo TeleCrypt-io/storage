@@ -3672,7 +3672,7 @@ dependencies = [
 
 [[package]]
 name = "telecrypt-io"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -3682,12 +3682,12 @@ dependencies = [
  "matrix-sdk-crypto",
  "mime",
  "mime_guess",
- "oauth2",
  "reqwest",
  "rpassword",
  "scraper",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",

@@ -140,10 +140,10 @@ async fn close_failure_preserves_committed_mutation_identifiers() {
     let committed = vault::create(&opened, "Committed vault").await.unwrap();
     opened
         .profile
-        .write("close-failure.json", &json!({}))
+        .write("backup-pending.json", &json!({}))
         .unwrap();
     fs::set_permissions(
-        opened.profile.path("close-failure.json"),
+        opened.profile.path("backup-pending.json"),
         fs::Permissions::from_mode(0o644),
     )
     .unwrap();
@@ -379,7 +379,7 @@ async fn failed_media_put_cleans_allocation_when_owner_endpoint_confirms_absence
         let error = files::upload(&opened, "!vault:example.test", &source, None)
             .await
             .unwrap_err();
-        assert_eq!(error.to_string(), "media upload failed");
+        assert_eq!(error.to_string(), "media upload failed (HTTP 403)");
         assert!(error.details["uploadReceipt"].is_null());
         assert!(files::receipts(&opened.profile).unwrap().is_empty());
         session::logout_guard(&opened.profile, false).unwrap();
@@ -556,21 +556,9 @@ async fn vault_creation_rejects_bad_room_ids_before_success_or_partial_results()
         assert!(error.to_string().contains("room ID"));
         assert!(error.details["id"].is_null());
     }
-    Mock::given(method("DELETE"))
-        .and(path("/_matrix/client/v3/room_keys/version/1"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-        .mount(&server)
-        .await;
-    opened
-        .client
-        .encryption()
-        .backups()
-        .disable()
-        .await
-        .unwrap();
-    let error = vault::create(&opened, "Vault").await.unwrap_err();
-    assert_eq!(error.details["code"], "MUTATION_PARTIAL");
-    assert_eq!(error.details["id"], "!created:example.test");
+    // Unencrypted vault creation does not need room-key backup settlement.
+    let created = vault::create(&opened, "Vault").await.unwrap();
+    assert_eq!(created["id"], "!created:example.test");
     opened.close().await.unwrap();
 }
 

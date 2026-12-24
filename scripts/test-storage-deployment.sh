@@ -47,19 +47,17 @@ selector() {
 manual_stage="$(selector workflow_dispatch refs/heads/main main stage '')"
 grep -Fx 'tag=' <<<"$manual_stage" >/dev/null
 grep -Fx "source_sha=$stage_sha" <<<"$manual_stage" >/dev/null
-grep -Fx "source_ref=$stage_sha" <<<"$manual_stage" >/dev/null
 grep -Fx 'source_kind=branch' <<<"$manual_stage" >/dev/null
 grep -Fx 'metadata_source_ref=stage' <<<"$manual_stage" >/dev/null
 
 manual_production="$(selector workflow_dispatch refs/heads/main main production storage-web-v1.2.3)"
 grep -Fx "source_sha=$release_sha" <<<"$manual_production" >/dev/null
 grep -Fx 'source_kind=release' <<<"$manual_production" >/dev/null
-grep -Fx "source_ref=$release_sha" <<<"$manual_production" >/dev/null
 grep -Fx 'metadata_source_ref=storage-web-v1.2.3' <<<"$manual_production" >/dev/null
 # Moving a selected tag cannot change the selected checkout or its toolchain inputs.
 git -C "$selection_repo" tag -fa storage-web-v1.2.3 "$stage_sha" -m moved >/dev/null
-selected_ref="$(sed -n 's/^source_ref=//p' <<<"$manual_production")"
-git -C "$selection_repo" checkout --quiet --detach "$selected_ref"
+selected_sha="$(sed -n 's/^source_sha=//p' <<<"$manual_production")"
+git -C "$selection_repo" checkout --quiet --detach "$selected_sha"
 test "$(git -C "$selection_repo" rev-parse HEAD)" = "$release_sha"
 test "$(tail -n 1 "$selection_repo/source")" = stage
 assert_failure selector workflow_dispatch refs/heads/main main production ''

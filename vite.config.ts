@@ -59,10 +59,7 @@ export default defineConfig(({ mode }) => ({
       hmr: false,
       forwardConsole: false,
       fs: {
-        // The browser acceptance run links the task SDK checkout so its real
-        // Matrix WASM asset is outside this Web checkout's default allowlist.
-        // Vite resolves these paths from the project root.
-        allow: [".", "../storage-sdk"],
+        allow: ["."],
       },
     },
   } : {}),

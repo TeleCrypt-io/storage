@@ -153,10 +153,17 @@ pub fn attachment(name: &str, mimetype: &str, size: usize, file: Value) -> Resul
 }
 
 pub async fn upload(opened: &Opened, id: &str, path: &Path, name: Option<&str>) -> Result<Value> {
-    if !receipts(&opened.profile)?.is_empty() {
+    let existing = receipts(&opened.profile)?;
+    if existing
+        .iter()
+        .any(|r| r.outcome != "event-acknowledged-backup-pending")
+    {
         return Err(Error::new(
             "pending upload receipts remain; settle or clean up uploads before another upload",
         ));
+    }
+    if !existing.is_empty() {
+        opened.settle().await?;
     }
     let data = read_upload(path)?;
     let name = name
@@ -186,12 +193,13 @@ pub async fn upload(opened: &Opened, id: &str, path: &Path, name: Option<&str>) 
         .write(&receipt.name, &receipt)
         .map_err(|e| receipt_error(e, &receipt))?;
     // Persist the URI before sending any bytes so an interrupted PUT can be cleaned.
-    if let Err(error) = opened
-        .client
-        .media()
-        .upload_preallocated(preallocated, &mime::APPLICATION_OCTET_STREAM, ciphertext)
-        .await
-        .context("media upload failed")
+    if let Err(error) = media::upload(
+        &opened.media_http,
+        &opened.session,
+        &receipt.media_id,
+        ciphertext,
+    )
+    .await
     {
         if media::delete(&opened.http, &opened.session, &receipt.media_id)
             .await
@@ -469,8 +477,13 @@ pub async fn download(opened: &Opened, id: &str, file_id: &str, dest: &Path) -> 
         return Err(Error::new("download destination already exists"));
     }
     let file = find(&vault::room(opened, id, false).await?, file_id).await?;
-    let encrypted =
-        media::download(&opened.http, &opened.session, file.media()?, MAX_UPLOAD).await?;
+    let encrypted = media::download(
+        &opened.media_http,
+        &opened.session,
+        file.media()?,
+        MAX_UPLOAD,
+    )
+    .await?;
     let bytes = decrypt(&encrypted, &file.content["file"])?;
     if bytes.len() as u64 > MAX_UPLOAD {
         return Err(Error::code(

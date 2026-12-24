@@ -35,13 +35,16 @@ jobs:
           package-manager-cache: false
 
       - name: Pin npm to the selected source version
+        id: toolchain
         if: startsWith(github.ref_name, 'storage-web-v') || startsWith(github.ref_name, 'storage-sdk-v')
         shell: bash
         run: |
           set -euo pipefail
+          node_version="$(cat .node-version)"
           npm_version="$(node -p 'require("./package.json").packageManager.replace(/^npm@/u, "")')"
           npm install --global "npm@$npm_version"
           test "$(npm --version)" = "$npm_version"
+          printf 'node_version=%s\nnpm_version=%s\n' "$node_version" "$npm_version" >>"$GITHUB_OUTPUT"
 
       - name: Install the CLI Rust toolchain and notice generator
         if: startsWith(github.ref_name, 'storage-cli-v')
@@ -66,6 +69,9 @@ jobs:
           name: prepared-release
           path: release/${{ env.RELEASE_TAG }}/
           if-no-files-found: error
+    outputs:
+      node_version: ${{ steps.toolchain.outputs.node_version }}
+      npm_version: ${{ steps.toolchain.outputs.npm_version }}
 
   publish:
     needs: prepare
@@ -86,9 +92,17 @@ jobs:
       - uses: actions/setup-node@v7.2.0
         if: startsWith(github.ref_name, 'storage-sdk-v')
         with:
-          node-version: "24.22.1"
+          node-version: ${{ needs.prepare.outputs.node_version }}
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
+      - name: Pin npm in publish job
+        if: startsWith(github.ref_name, 'storage-sdk-v')
+        env:
+          NPM_VERSION: ${{ needs.prepare.outputs.npm_version }}
+        run: |
+          set -euo pipefail
+          npm install --global "npm@$NPM_VERSION"
+          test "$(npm --version)" = "$NPM_VERSION"
       - uses: actions/attest@v4
         with:
           subject-path: release/${{ env.RELEASE_TAG }}/*

@@ -254,7 +254,7 @@ pub async fn restore(opened: &Opened, key_stdin: bool) -> Result<Value> {
             "a new Recovery Key is awaiting confirmation; resume setup or confirm-saved",
         ));
     }
-    if state.ready {
+    if state.ready && native_ready(opened).await? {
         return Err(Error::new("Key Safe is already ready on this device"));
     }
     let key = zeroize::Zeroizing::new(register::secret_input(key_stdin, "Recovery Key").await?);

@@ -29,6 +29,14 @@ interface LocalState {
 }
 type WithKey = <T>(key: Uint8Array<ArrayBuffer>, fn: () => Promise<T>, signal?: AbortSignal) => Promise<T>;
 
+function equalKeyMaps(a: Record<string, string> | undefined, b: Record<string, string> | undefined): boolean {
+  if (!a || !b) return a === b;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every((k) => Object.prototype.hasOwnProperty.call(b, k) && a[k] === b[k]);
+}
+
 /** The local saved-key acknowledgement and Matrix's existing encryption setup. */
 export class DecryptionKeySafe {
   private memory: LocalState = {};
@@ -244,7 +252,7 @@ export class DecryptionKeySafe {
       [server.self_signing_keys?.[user], cached.self_signing_key],
       [server.user_signing_keys?.[user], cached.user_signing_key],
     ]) {
-      if (remote && JSON.stringify(remote.keys) !== JSON.stringify(local!.keys)) {
+      if (remote && !equalKeyMaps(remote.keys, local!.keys)) {
         throw new StorageError("account signing keys changed; unlock the existing Decryption Key Safe");
       }
     }
@@ -272,7 +280,7 @@ export class DecryptionKeySafe {
     if (remote && !status.privateKeysInSecretStorage && !hasPrivateKeys) {
       throw new StorageError("Use the existing account signing keys; automatic replacement is not allowed");
     }
-    if (remote && hasPrivateKeys && cached?.master_key && JSON.stringify(remote.keys) !== JSON.stringify(cached.master_key.keys)) {
+    if (remote && hasPrivateKeys && cached?.master_key && !equalKeyMaps(remote.keys, cached.master_key.keys)) {
       throw new StorageError("Account signing keys changed; this login must unlock the existing Decryption Key Safe");
     }
   }

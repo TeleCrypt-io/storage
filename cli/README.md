@@ -54,9 +54,10 @@ With registration's `--email-code -`, wait for `Email verification code: ` on st
 before supplying the code on stdin and closing the pipe.
 
 Fresh session tokens are reused; refresh/discovery occurs within 120 seconds of
-expiry or on an explicit unknown-token retry. Logout preparation and revocation
-each have a two-minute limit and handle SIGINT/SIGTERM. An authorized logout retry
-resumes revocation directly, using its saved progress.
+expiry (and on `M_UNKNOWN_TOKEN` in the legacy Matrix logout fallback). Logout
+preparation and revocation each have a two-minute limit and handle SIGINT/SIGTERM,
+deleting only CLI-owned profile files while preserving unrelated user files. An
+authorized logout retry resumes revocation directly, using its saved progress.
 
 Pending receipts block deleting their vault. Failed media uploads attempt automatic
 owner cleanup; confirmed absence releases the receipt. Cleanup also reconciles

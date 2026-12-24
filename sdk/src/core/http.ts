@@ -26,6 +26,8 @@ export class ResponseBodyReadError extends Error {
 export interface ResponseBodyOptions {
   /** Error returned when the body signal aborts. */
   abortError?: () => Error;
+  /** Maximum time to wait for the next stream chunk before aborting as stalled. */
+  idleTimeoutMs?: number;
 }
 
 function abortError(): DOMException {
@@ -139,22 +141,31 @@ async function readResponseBodyInternal(
   const chunks: Uint8Array<ArrayBuffer>[] = [];
   let bytesRead = 0;
   const readChunk = (): Promise<ReadableStreamReadResult<Uint8Array>> => {
-    if (!signal) return reader.read();
-    if (signal.aborted) {
+    const idleMs = options.idleTimeoutMs;
+    if (!signal && idleMs === undefined) return reader.read();
+    if (signal?.aborted) {
       cancelReader();
       return Promise.reject(options.abortError?.() ?? abortError());
     }
     return new Promise((resolve, reject) => {
       let settled = false;
-      const cleanup = (): void => signal.removeEventListener("abort", onAbort);
-      const onAbort = (): void => {
+      let idleTimer: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = (): void => {
+        if (idleTimer !== undefined) clearTimeout(idleTimer);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const fail = (err: Error): void => {
         if (settled) return;
         settled = true;
         cancelReader();
         cleanup();
-        reject(options.abortError?.() ?? abortError());
+        reject(err);
       };
-      signal.addEventListener("abort", onAbort, { once: true });
+      const onAbort = (): void => fail(options.abortError?.() ?? abortError());
+      if (idleMs !== undefined) {
+        idleTimer = setTimeout(() => fail(options.abortError?.() ?? new Error("response stream timed out")), idleMs);
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
       reader.read().then(
         (result) => {
           if (settled) return;
@@ -209,8 +220,9 @@ export function readResponseBody(
   response: Response,
   signal?: AbortSignal,
   options: ResponseBodyOptions = {},
+  maxBytes?: number,
 ): Promise<ResponseBody> {
-  return readResponseBodyInternal(response, signal, options);
+  return readResponseBodyInternal(response, signal, options, maxBytes);
 }
 
 /** Read successful product media with the SDK's single plaintext-size ceiling. */

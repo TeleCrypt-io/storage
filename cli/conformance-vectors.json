@@ -12,6 +12,8 @@
     "Bad\u0000Name",
     "Line\nBreak",
     "Del\u007fChar",
+    "C1\u0085NextLine",
+    "C1\u009fApc",
     "BiDi\u202eSpoof",
     "LRI\u2066Isolate",
     "PDI\u2069End"
@@ -38,6 +40,8 @@
     "ctrl\u0007.txt",
     "line\n.txt",
     "del\u007f.txt",
+    "docs/c1\u0085.txt",
+    "docs/c1\u009f.txt",
     "docs/inv\u202efdp.exe",
     "docs/\u2066hidden/a.txt",
     "docs/\u2069end.txt"

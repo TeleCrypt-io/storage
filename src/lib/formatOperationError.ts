@@ -1,4 +1,4 @@
-import { formatDiagnosticError } from "./errorDetails";
+import { formatDiagnosticError } from "@telecrypt-io/storage/core";
 
 /**
  * The SDK owns its user-facing StorageError messages, including whether a mutation may

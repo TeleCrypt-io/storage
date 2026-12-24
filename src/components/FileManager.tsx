@@ -7,11 +7,13 @@ import { formatOperationError } from "../lib/formatOperationError";
 import { withAccountSignal } from "../lib/accountOperation";
 import {
   clearPendingUpload,
+  isCleanupPendingUpload,
   loadPendingUploads,
   savePendingUpload,
   samePendingUpload,
   type PendingUpload,
 } from "../lib/pendingUploads";
+import { getPendingBackups, retryPendingBackups, trackPendingBackup } from "../lib/keyBackup";
 import { DetailsPanel, type Selection } from "./DetailsPanel";
 import { VaultContents } from "./VaultContents";
 
@@ -37,6 +39,7 @@ export function FileManager() {
   const error = [mutationError, refreshError].filter(Boolean).join("\n") || null;
   const [busy, setBusy] = useState(false);
   const [pendingUploads, setPendingUploads] = useState<PendingUpload[]>([]);
+  const [pendingBackupsCount, setPendingBackupsCount] = useState(0);
   const [cleanupError, setCleanupError] = useState<string | null>(null);
   const [cleanupBusy, setCleanupBusy] = useState(false);
   const cleanupInflightRef = useRef(false);
@@ -84,12 +87,23 @@ export function FileManager() {
   // oxlint-disable react/set-state-in-effect
   useEffect(() => {
     setPendingUploads([]);
+    setPendingBackupsCount(0);
     setCleanupError(null);
     setCleanupBusy(false);
     cleanupInflightRef.current = false;
+    if (storage) {
+      try {
+        setPendingBackupsCount(getPendingBackups(storage).length);
+      } catch {
+        setPendingBackupsCount(0);
+      }
+    }
     if (!accountHomeserver || !accountUserId) return;
     try {
-      setPendingUploads(loadPendingUploads({ homeserver: accountHomeserver, userId: accountUserId }));
+      const loaded = loadPendingUploads({ homeserver: accountHomeserver, userId: accountUserId });
+      // Committed uploads (fileId present / backup-pending) belong strictly to key backup retry,
+      // never to destructive cleanup.
+      setPendingUploads(loaded.filter(isCleanupPendingUpload));
     } catch (error) {
       setCleanupError(formatOperationError(error));
     }
@@ -99,21 +113,33 @@ export function FileManager() {
   function handlePartialUpload(expectedStorage: core.TeleCryptIOStorage, failure: core.MutationPartialError) {
     if (!session) return false;
     const isCurrent = storageRef.current === expectedStorage && !accountSignal?.aborted;
-    const { mediaId, fileId } = failure instanceof core.UploadPartialError
-      ? failure.uploadReceipt
-      : { mediaId: failure.completedIds[0], fileId: failure.completedIds[1] };
-    if (failure instanceof core.UploadPartialError && failure.outcome !== "incomplete") {
-      if (isCurrent) setCleanupError(formatOperationError(failure));
+    const receipt: PendingUpload | null = failure instanceof core.UploadPartialError
+      ? { ...failure.uploadReceipt }
+      : failure.operation === "file upload" && failure.treeId && failure.completedIds[0]
+        ? {
+            treeId: failure.treeId,
+            mediaId: failure.completedIds[0],
+            fileId: failure.completedIds[1],
+            status: failure.completedIds[1] ? "backup-pending" : "uploading",
+          }
+        : null;
+    if (!receipt) return false;
+    if (
+      (failure instanceof core.UploadPartialError && failure.outcome !== "incomplete") ||
+      !isCleanupPendingUpload(receipt)
+    ) {
+      if (isCurrent) {
+        setCleanupError(formatOperationError(failure));
+        setPendingBackupsCount(getPendingBackups(expectedStorage).length || 1);
+      }
       return true;
     }
-    if (failure.operation !== "file upload" || !failure.treeId || !mediaId) return false;
-    const target = { treeId: failure.treeId, mediaId, fileId };
     if (isCurrent) {
       setCleanupError(formatOperationError(failure));
-      setPendingUploads((current) => current.some((item) => samePendingUpload(item, target)) ? current : [...current, target]);
+      setPendingUploads((current) => current.some((item) => samePendingUpload(item, receipt)) ? current : [...current, receipt]);
     }
     try {
-      savePendingUpload(session, target);
+      savePendingUpload(session, receipt);
     } catch (error) {
       if (isCurrent) setCleanupError(`Upload cleanup details could not be saved; keep this page open. ${formatOperationError(error)}`);
     }
@@ -128,13 +154,55 @@ export function FileManager() {
     setCleanupBusy(true);
     setCleanupError(null);
     try {
+      const reconciled = await withAccountSignal(accountSignal, () =>
+        core.reconcileUploadReceipt(expectedStorage, target, { signal: accountSignal ?? undefined }),
+      );
+      if (reconciled.fileId) {
+        savePendingUpload(session, reconciled);
+        trackPendingBackup(expectedStorage, {
+          treeId: reconciled.treeId,
+          fileId: reconciled.fileId,
+          metadataEventId: reconciled.metadataEventId ?? reconciled.fileId,
+          mediaId: reconciled.mediaId,
+        });
+        if (isCurrentStorage(expectedStorage, generation)) {
+          setPendingUploads((current) => current.filter((item) => !samePendingUpload(item, target)));
+          setPendingBackupsCount(getPendingBackups(expectedStorage).length);
+          setCleanupError("That upload already finished on the server. Use Retry key backup instead of deleting it.");
+        }
+        return;
+      }
       await withAccountSignal(accountSignal, () => core.cleanupFileUpload(
-        expectedStorage, target.treeId, target.mediaId, target.fileId,
+        expectedStorage, target.treeId, target.mediaId, undefined,
         { signal: accountSignal ?? undefined },
       ));
       clearPendingUpload(session, target);
       if (isCurrentStorage(expectedStorage, generation)) {
         setPendingUploads((current) => current.filter((item) => !samePendingUpload(item, target)));
+      }
+    } catch (error) {
+      if (isCurrentStorage(expectedStorage, generation)) setCleanupError(formatOperationError(error));
+    } finally {
+      if (isCurrentStorage(expectedStorage, generation)) {
+        cleanupInflightRef.current = false;
+        setCleanupBusy(false);
+      }
+    }
+  }
+
+  async function handleRetryBackups() {
+    if (!storage || cleanupInflightRef.current) return;
+    const expectedStorage = storage;
+    const generation = storageGenerationRef.current;
+    cleanupInflightRef.current = true;
+    setCleanupBusy(true);
+    setCleanupError(null);
+    try {
+      await withAccountSignal(accountSignal, () =>
+        retryPendingBackups(expectedStorage, accountSignal ?? undefined),
+      );
+      if (isCurrentStorage(expectedStorage, generation)) {
+        setPendingBackupsCount(getPendingBackups(expectedStorage).length);
       }
     } catch (error) {
       if (isCurrentStorage(expectedStorage, generation)) setCleanupError(formatOperationError(error));
@@ -523,8 +591,22 @@ export function FileManager() {
       </aside>
 
       <section className="vault-main">
-        {(pendingUploads.length > 0 || cleanupError) && (
+        {(pendingUploads.length > 0 || pendingBackupsCount > 0 || cleanupError) && (
           <div className="error" data-testid="pending-upload-cleanup">
+            {pendingBackupsCount > 0 && (
+              <p>
+                Decryption keys for committed uploads are still waiting for key backup.
+                {" "}
+                <button
+                  className="btn btn-sm"
+                  disabled={cleanupBusy}
+                  onClick={() => void handleRetryBackups()}
+                  data-testid="retry-key-backup"
+                >
+                  Retry key backup
+                </button>
+              </p>
+            )}
             {pendingUploads.map((target) => (
               <p key={`${target.treeId}:${target.mediaId}`}>
                 <>

@@ -25,7 +25,7 @@ import {
   hasOidcCallback,
   revokeSessionOnServer,
 } from "../lib/oidcAuth";
-import { loadPendingUploads } from "../lib/pendingUploads";
+import { isCleanupPendingUpload, loadPendingUploads } from "../lib/pendingUploads";
 import { clearSession, loadSession, saveSession, type Session } from "../lib/session";
 
 export type ConnectionStatus = "signed-out" | "connecting" | "ready" | "error";
@@ -277,7 +277,7 @@ export function StorageProvider({ children }: { children: ReactNode }) {
         }
         await settleKeyBackupBeforeLogout(live);
       }
-      if (current && loadPendingUploads(current).length > 0) {
+      if (current && loadPendingUploads(current).some(isCleanupPendingUpload)) {
         throw new Error("Finish or clean up pending uploads in Files before logging out.");
       }
     },

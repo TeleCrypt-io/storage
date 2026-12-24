@@ -2,16 +2,14 @@
  * Browser-facing SDK boundary.
  *
  * The SDK barrel is the sole operation/OIDC authority; this boundary
- * adds browser backup settlement and ownership presentation without copying
- * Matrix mutations into the UI.
+ * adds browser backup settlement ONLY for encrypted timeline mutations
+ * (file upload and file rename) — unencrypted vault creation/rename need no key backup.
  */
 import * as sdk from "@telecrypt-io/storage";
 import { backedUp, forgetDeletedBackup } from "./keyBackup";
 
 export * from "@telecrypt-io/storage";
 
-export const createVault = backedUp(sdk.createVault, "vault creation");
-export const renameVault = backedUp(sdk.renameVault, "vault rename");
 export const uploadFile = backedUp(sdk.uploadFile, "file upload", (args) => args[0]);
 export const renameFile = backedUp(sdk.renameFile, "file rename", (args) => args[0]);
 

@@ -2,7 +2,12 @@
  * Direct, single-room async Storage operations matching TeleCrypt's pure-Rust CLI.
  */
 import { EventType, MatrixError, type MatrixClient } from "matrix-js-sdk";
-import { TeleCryptIOStorage, withMatrixMutationAbort, type UploadReceiptWriter } from "../TeleCryptIOStorage.js";
+import {
+  TeleCryptIOStorage,
+  withMatrixMutationAbort,
+  type UploadReceipt,
+  type UploadReceiptWriter,
+} from "../TeleCryptIOStorage.js";
 import { deleteOwnedMedia, redactFile } from "../media.js";
 import { prepareReaderHistorySharing } from "../sharing.js";
 import { validateMatrixEventId, validateMatrixRoomId, validateMatrixUserId } from "./constants.js";
@@ -204,8 +209,10 @@ export async function createVault(
   name: string,
   options?: OperationOptions,
 ): Promise<VaultInfo> {
-  await storage.keySafe.requireReady({ signal: options?.signal });
-  return withRateLimitRetry(() => storage.createVaultRoom(name, options?.signal), options?.signal);
+  return withOperationTimeout(options, async (signal) => {
+    await storage.keySafe.requireReady({ signal });
+    return withRateLimitRetry(() => storage.createVaultRoom(name, signal), signal);
+  });
 }
 
 export async function listVaults(storage: TeleCryptIOStorage, options?: OperationOptions): Promise<VaultInfo[]> {
@@ -216,8 +223,10 @@ export async function listVaults(storage: TeleCryptIOStorage, options?: Operatio
 }
 
 export async function listPendingInvites(storage: TeleCryptIOStorage, options?: OperationOptions): Promise<VaultInfo[]> {
-  await storage.keySafe.requireReady({ signal: options?.signal });
-  return storage.listInvitedVaultRooms().map((room) => ({ id: room.roomId, name: room.name || "Shared vault" }));
+  return withOperationTimeout(options, async (signal) => {
+    await storage.keySafe.requireReady({ signal });
+    return storage.listInvitedVaultRooms().map((room) => ({ id: room.roomId, name: room.name || "Shared vault" }));
+  });
 }
 
 export async function renameVault(
@@ -226,15 +235,17 @@ export async function renameVault(
   name: string,
   options?: OperationOptions,
 ): Promise<RenameResult> {
-  await storage.keySafe.requireReady({ signal: options?.signal });
-  validateMatrixRoomId(vaultId, "vault ID");
-  validateName(name, "vault name");
-  if (!storage.getVaultRoom(vaultId)) throw new StorageError("vault not found");
-  await withRateLimitRetry(
-    () => withMatrixMutationAbort(() => storage.getClient().setRoomName(vaultId, name), options?.signal, "rename vault"),
-    options?.signal,
-  );
-  return { id: vaultId, name };
+  return withOperationTimeout(options, async (signal) => {
+    await storage.keySafe.requireReady({ signal });
+    validateMatrixRoomId(vaultId, "vault ID");
+    validateName(name, "vault name");
+    if (!storage.getVaultRoom(vaultId)) throw new StorageError("vault not found");
+    await withRateLimitRetry(
+      () => withMatrixMutationAbort(() => storage.getClient().setRoomName(vaultId, name), signal, "rename vault"),
+      signal,
+    );
+    return { id: vaultId, name };
+  });
 }
 
 export async function deleteVault(
@@ -242,39 +253,47 @@ export async function deleteVault(
   vaultId: string,
   options?: OperationOptions,
 ): Promise<DeleteResult> {
-  await storage.keySafe.requireReady({ signal: options?.signal });
-  validateMatrixRoomId(vaultId, "vault ID");
-  const client = storage.getClient();
-  const self = client.getUserId();
-  if (!self) throw new StorageError("Matrix user identity is unavailable");
+  return withOperationTimeout(options, async (signal) => {
+    await storage.keySafe.requireReady({ signal });
+    validateMatrixRoomId(vaultId, "vault ID");
+    const client = storage.getClient();
+    const self = client.getUserId();
+    if (!self) throw new StorageError("Matrix user identity is unavailable");
 
-  const files = await storage.listVaultFiles(vaultId, options?.signal);
-  if (files.length > 0) throw new NonEmptyTreeError(vaultId);
-
-  const members = await storage.listMembers(vaultId, { signal: options?.signal });
-  for (const member of members) {
-    if (member.userId === self) continue;
     try {
-      await withRateLimitRetry(
-        () => withMatrixMutationAbort(() => client.kick(vaultId, member.userId, "Vault deleted"), options?.signal, "kick member"),
-        options?.signal,
-      );
+      await storage.assertVaultEmpty(vaultId, signal);
+    } catch (error) {
+      if (error instanceof StorageError && error.message.includes("nonempty vault")) {
+        throw new NonEmptyTreeError(vaultId);
+      }
+      throw error;
+    }
+
+    const members = await storage.listMembers(vaultId, { signal });
+    for (const member of members) {
+      if (member.userId === self) continue;
+      try {
+        await withRateLimitRetry(
+          () => withMatrixMutationAbort(() => client.kick(vaultId, member.userId, "Vault deleted"), signal, "kick member"),
+          signal,
+        );
+      } catch (error) {
+        if (!isGoneError(error)) throw error;
+      }
+    }
+    try {
+      await withRateLimitRetry(() => withMatrixMutationAbort(() => client.leave(vaultId), signal, "leave vault"), signal);
     } catch (error) {
       if (!isGoneError(error)) throw error;
     }
-  }
-  try {
-    await withRateLimitRetry(() => withMatrixMutationAbort(() => client.leave(vaultId), options?.signal, "leave vault"), options?.signal);
-  } catch (error) {
-    if (!isGoneError(error)) throw error;
-  }
-  try {
-    await withRateLimitRetry(() => withMatrixMutationAbort(() => client.forget(vaultId), options?.signal, "forget vault"), options?.signal);
-  } catch (error) {
-    if (!isGoneError(error)) throw error;
-  }
-  client.store?.removeRoom(vaultId);
-  return { id: vaultId, deleted: true };
+    try {
+      await withRateLimitRetry(() => withMatrixMutationAbort(() => client.forget(vaultId), signal, "forget vault"), signal);
+    } catch (error) {
+      if (!isGoneError(error)) throw error;
+    }
+    client.store?.removeRoom(vaultId);
+    return { id: vaultId, deleted: true };
+  });
 }
 
 export async function joinVault(
@@ -282,20 +301,22 @@ export async function joinVault(
   vaultId: string,
   options?: OperationOptions,
 ): Promise<JoinResult> {
-  await storage.keySafe.requireReady({ signal: options?.signal });
-  validateMatrixRoomId(vaultId, "vault ID");
-  const client = storage.getClient();
-  await withRateLimitRetry(
-    () => withMatrixMutationAbort(() => client.joinRoom(vaultId), options?.signal, "join vault"),
-    options?.signal,
-  );
-  try {
-    await waitForCondition(() => storage.getVaultRoom(vaultId), { timeoutMs: 15_000, signal: options?.signal });
-  } catch (error) {
-    if (error instanceof ConditionTimeoutError) throw new StorageError("joined room is not a valid encrypted vault");
-    throw error;
-  }
-  return { vaultId, joined: true };
+  return withOperationTimeout(options, async (signal) => {
+    await storage.keySafe.requireReady({ signal });
+    validateMatrixRoomId(vaultId, "vault ID");
+    const client = storage.getClient();
+    await withRateLimitRetry(
+      () => withMatrixMutationAbort(() => client.joinRoom(vaultId), signal, "join vault"),
+      signal,
+    );
+    try {
+      await waitForCondition(() => storage.getVaultRoom(vaultId), { timeoutMs: 15_000, signal });
+    } catch (error) {
+      if (error instanceof ConditionTimeoutError) throw new StorageError("joined room is not a valid encrypted vault");
+      throw error;
+    }
+    return { vaultId, joined: true };
+  });
 }
 
 export async function declineInvite(
@@ -303,25 +324,27 @@ export async function declineInvite(
   vaultId: string,
   options?: OperationOptions,
 ): Promise<DeleteResult> {
-  await storage.keySafe.requireReady({ signal: options?.signal });
-  validateMatrixRoomId(vaultId, "vault ID");
-  const client = storage.getClient();
-  const room = client.getRoom(vaultId);
-  if (room && !hasStorageVaultMarkersRoom(room)) {
-    throw new StorageError("room is not a TeleCrypt vault invite");
-  }
-  try {
-    await withRateLimitRetry(() => withMatrixMutationAbort(() => client.leave(vaultId), options?.signal, "decline invite"), options?.signal);
-  } catch (error) {
-    if (!isGoneError(error)) throw error;
-  }
-  try {
-    await withRateLimitRetry(() => withMatrixMutationAbort(() => client.forget(vaultId), options?.signal, "forget invite"), options?.signal);
-  } catch (error) {
-    if (!isGoneError(error)) throw error;
-  }
-  client.store?.removeRoom(vaultId);
-  return { id: vaultId, deleted: true };
+  return withOperationTimeout(options, async (signal) => {
+    await storage.keySafe.requireReady({ signal });
+    validateMatrixRoomId(vaultId, "vault ID");
+    const client = storage.getClient();
+    const room = client.getRoom(vaultId);
+    if (room && !hasStorageVaultMarkersRoom(room)) {
+      throw new StorageError("room is not a TeleCrypt vault invite");
+    }
+    try {
+      await withRateLimitRetry(() => withMatrixMutationAbort(() => client.leave(vaultId), signal, "decline invite"), signal);
+    } catch (error) {
+      if (!isGoneError(error)) throw error;
+    }
+    try {
+      await withRateLimitRetry(() => withMatrixMutationAbort(() => client.forget(vaultId), signal, "forget invite"), signal);
+    } catch (error) {
+      if (!isGoneError(error)) throw error;
+    }
+    client.store?.removeRoom(vaultId);
+    return { id: vaultId, deleted: true };
+  });
 }
 
 export async function listFiles(
@@ -329,23 +352,25 @@ export async function listFiles(
   vaultId: string,
   options?: OperationOptions,
 ): Promise<ListedFileInfo[]> {
-  await storage.keySafe.requireReady({ signal: options?.signal });
-  const client = storage.getClient();
-  const self = client.getUserId();
-  const room = storage.getVaultRoom(vaultId);
-  if (!room || !self) throw new StorageError("vault not found");
-  const canSend = room.currentState.maySendEvent(EventType.RoomMessage, self);
-  const canRedactOwn = room.currentState.maySendEvent(EventType.RoomRedaction, self);
-  const entries = await storage.listVaultFiles(vaultId, options?.signal);
-  return entries.map((entry) => ({
-    id: entry.id,
-    name: entry.path,
-    ownerUserId: entry.sender,
-    mimetype: entry.mimetype,
-    size: entry.size ?? undefined,
-    canRename: canSend && entry.sender === self,
-    canDelete: entry.sender === self && canRedactOwn,
-  }));
+  return withOperationTimeout(options, async (signal) => {
+    await storage.keySafe.requireReady({ signal });
+    const client = storage.getClient();
+    const self = client.getUserId();
+    const room = storage.getVaultRoom(vaultId);
+    if (!room || !self) throw new StorageError("vault not found");
+    const canSend = room.currentState.maySendEvent(EventType.RoomMessage, self);
+    const canRedactOwn = room.currentState.maySendEvent(EventType.RoomRedaction, self);
+    const entries = await storage.listVaultFiles(vaultId, signal);
+    return entries.map((entry) => ({
+      id: entry.id,
+      name: entry.path,
+      ownerUserId: entry.sender,
+      mimetype: entry.mimetype,
+      size: entry.size ?? undefined,
+      canRename: canSend && entry.sender === self,
+      canDelete: entry.sender === self && canRedactOwn,
+    }));
+  });
 }
 
 export async function uploadFile(
@@ -356,27 +381,29 @@ export async function uploadFile(
   mimetype = "application/octet-stream",
   options?: UploadFileOptions,
 ): Promise<UploadResult> {
-  await storage.keySafe.requireReady({ signal: options?.signal });
-  const data = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-  const { eventId, receipt } = await storage.uploadVaultFile(
-    vaultId,
-    name,
-    data,
-    mimetype,
-    options?.signal,
-    options?.onUploadReceipt,
-  );
-  const self = storage.getClient().getUserId() ?? "";
-  return {
-    id: eventId,
-    name,
-    ownerUserId: self,
-    mimetype,
-    size: bytes.byteLength,
-    backupState: "pending",
-    uploadReceipt: receipt,
-    backupTarget: { treeId: vaultId, fileId: eventId, metadataEventId: eventId, mediaId: receipt.mediaId },
-  };
+  return withOperationTimeout(options, async (signal) => {
+    await storage.keySafe.requireReady({ signal });
+    const data = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    const { eventId, receipt } = await storage.uploadVaultFile(
+      vaultId,
+      name,
+      data,
+      mimetype,
+      signal,
+      options?.onUploadReceipt,
+    );
+    const self = storage.getClient().getUserId() ?? "";
+    return {
+      id: eventId,
+      name,
+      ownerUserId: self,
+      mimetype,
+      size: bytes.byteLength,
+      backupState: "pending",
+      uploadReceipt: receipt,
+      backupTarget: { treeId: vaultId, fileId: eventId, metadataEventId: eventId, mediaId: receipt.mediaId },
+    };
+  });
 }
 
 export async function downloadFile(
@@ -385,14 +412,16 @@ export async function downloadFile(
   fileId: string,
   options?: OperationOptions,
 ): Promise<DownloadedFile> {
-  await storage.keySafe.requireReady({ signal: options?.signal });
-  validateMatrixRoomId(vaultId, "vault ID");
-  validateMatrixEventId(fileId, "file ID");
-  const files = await storage.listVaultFiles(vaultId, options?.signal);
-  const entry = files.find((f) => f.id === fileId);
-  if (!entry) throw new StorageError("file not found");
-  const { data, mimetype } = await storage.downloadVaultFile(entry, options?.signal);
-  return { bytes: new Uint8Array(data), mimetype, name: entry.path };
+  return withOperationTimeout(options, async (signal) => {
+    await storage.keySafe.requireReady({ signal });
+    validateMatrixRoomId(vaultId, "vault ID");
+    validateMatrixEventId(fileId, "file ID");
+    const files = await storage.listVaultFiles(vaultId, signal);
+    const entry = files.find((f) => f.id === fileId);
+    if (!entry) throw new StorageError("file not found");
+    const { data, mimetype } = await storage.downloadVaultFile(entry, signal);
+    return { bytes: new Uint8Array(data), mimetype, name: entry.path };
+  });
 }
 
 export async function renameFile(
@@ -402,13 +431,15 @@ export async function renameFile(
   newName: string,
   options?: OperationOptions,
 ): Promise<RenameResult> {
-  await storage.keySafe.requireReady({ signal: options?.signal });
-  const editEventId = await storage.renameVaultFile(vaultId, fileId, newName, options?.signal);
-  return {
-    id: fileId,
-    name: newName,
-    backupTarget: { treeId: vaultId, fileId, metadataEventId: editEventId },
-  };
+  return withOperationTimeout(options, async (signal) => {
+    await storage.keySafe.requireReady({ signal });
+    const editEventId = await storage.renameVaultFile(vaultId, fileId, newName, signal);
+    return {
+      id: fileId,
+      name: newName,
+      backupTarget: { treeId: vaultId, fileId, metadataEventId: editEventId },
+    };
+  });
 }
 
 export async function deleteFile(
@@ -417,57 +448,72 @@ export async function deleteFile(
   fileId: string,
   options?: DeleteFileOptions,
 ): Promise<DeleteResult> {
-  await storage.keySafe.requireReady({ signal: options?.signal });
-  validateMatrixRoomId(vaultId, "vault ID");
-  validateMatrixEventId(fileId, "file ID");
-  const client = storage.getClient();
-  const self = client.getUserId();
-  if (!self) throw new StorageError("Matrix user identity is unavailable");
+  return withOperationTimeout(options, async (signal) => {
+    await storage.keySafe.requireReady({ signal });
+    validateMatrixRoomId(vaultId, "vault ID");
+    validateMatrixEventId(fileId, "file ID");
+    const client = storage.getClient();
+    const self = client.getUserId();
+    if (!self) throw new StorageError("Matrix user identity is unavailable");
 
-  const files = await storage.listVaultFiles(vaultId, options?.signal);
-  const entry = files.find((f) => f.id === fileId);
-  if (!entry) {
-    if (options?.mediaUri) {
-      await deleteOwnedMedia(client, options.mediaUri, options.signal);
-      return { id: fileId, deleted: true };
+    const files = await storage.listVaultFiles(vaultId, signal);
+    const entry = files.find((f) => f.id === fileId);
+    if (!entry) {
+      if (options?.mediaUri) {
+        await deleteOwnedMedia(client, options.mediaUri, signal);
+        return { id: fileId, deleted: true };
+      }
+      throw new StorageError("file not found");
     }
-    throw new StorageError("file not found");
-  }
-  if (entry.sender !== self) {
-    throw new StorageError("only the file uploader can delete this file");
-  }
-  const room = storage.getVaultRoom(vaultId);
-  if (!room) throw new StorageError("vault not found");
-  if (!room.currentState.maySendEvent(EventType.RoomRedaction, self)) {
-    throw new StorageError("redaction permission is required to delete this file");
-  }
-  const mediaUri = typeof entry.file.url === "string" ? entry.file.url : options?.mediaUri;
-  if (!mediaUri) throw new StorageError("file metadata is missing a media URL");
+    if (entry.sender !== self) {
+      throw new StorageError("only the file uploader can delete this file");
+    }
+    const room = storage.getVaultRoom(vaultId);
+    if (!room) throw new StorageError("vault not found");
+    if (!room.currentState.maySendEvent(EventType.RoomRedaction, self)) {
+      throw new StorageError("redaction permission is required to delete this file");
+    }
+    const mediaUri = typeof entry.file.url === "string" ? entry.file.url : options?.mediaUri;
+    if (!mediaUri) throw new StorageError("file metadata is missing a media URL");
 
-  // Step 1: synchronous physical media deletion.
-  await deleteOwnedMedia(client, mediaUri, options?.signal);
+    // Step 1: synchronous physical media deletion.
+    await deleteOwnedMedia(client, mediaUri, signal);
 
-  // Step 2: redact authoritative original event FIRST, then rename replacements.
-  const completed: string[] = [mediaUri];
-  try {
-    await withRateLimitRetry(
-      () => withMatrixMutationAbort(() => redactFile(client, vaultId, entry.id, options?.signal), options?.signal, "redact file"),
-      options?.signal,
-    );
-    completed.push(entry.id);
-    for (const replacementId of entry.replacementIds) {
+    // Step 2: redact authoritative original event FIRST, then rename replacements.
+    // Never swallow rename-replacement redaction errors silently.
+    const completed: string[] = [mediaUri];
+    try {
       await withRateLimitRetry(
-        () => withMatrixMutationAbort(() => redactFile(client, vaultId, replacementId, options?.signal), options?.signal, "redact rename"),
-        options?.signal,
-      ).catch(() => undefined);
+        () => withMatrixMutationAbort(() => redactFile(client, vaultId, entry.id, signal), signal, "redact file"),
+        signal,
+      );
+      completed.push(entry.id);
+      for (const replacementId of entry.replacementIds) {
+        await withRateLimitRetry(
+          () => withMatrixMutationAbort(() => redactFile(client, vaultId, replacementId, signal), signal, "redact rename"),
+          signal,
+        );
+        completed.push(replacementId);
+      }
+    } catch (error) {
+      throw new MutationPartialError("delete file", completed, "media deleted; event redaction incomplete", {
+        cause: error,
+        treeId: vaultId,
+      });
     }
-  } catch (error) {
-    throw new MutationPartialError("delete file", completed, "media deleted; event redaction incomplete", {
-      cause: error,
-      treeId: vaultId,
-    });
-  }
-  return { id: fileId, deleted: true };
+    return { id: fileId, deleted: true };
+  });
+}
+
+export async function reconcileUploadReceipt(
+  storage: TeleCryptIOStorage,
+  receipt: UploadReceipt,
+  options?: OperationOptions,
+): Promise<UploadReceipt> {
+  return withOperationTimeout(options, async (signal) => {
+    await storage.keySafe.requireReady({ signal });
+    return storage.reconcileUploadReceipt(receipt, signal);
+  });
 }
 
 export async function cleanupFileUpload(
@@ -477,8 +523,10 @@ export async function cleanupFileUpload(
   fileId?: string,
   options?: OperationOptions,
 ): Promise<void> {
-  await storage.keySafe.requireReady({ signal: options?.signal });
-  await storage.cleanupFileUpload(vaultId, mediaId, fileId, options);
+  return withOperationTimeout(options, async (signal) => {
+    await storage.keySafe.requireReady({ signal });
+    await storage.cleanupFileUpload(vaultId, mediaId, fileId, { ...options, signal });
+  });
 }
 
 export async function listMembers(
@@ -486,9 +534,11 @@ export async function listMembers(
   vaultId: string,
   options?: OperationOptions,
 ): Promise<Member[]> {
-  await storage.keySafe.requireReady({ signal: options?.signal });
-  validateMatrixRoomId(vaultId, "vault ID");
-  return storage.listMembers(vaultId, options);
+  return withOperationTimeout(options, async (signal) => {
+    await storage.keySafe.requireReady({ signal });
+    validateMatrixRoomId(vaultId, "vault ID");
+    return storage.listMembers(vaultId, { ...options, signal });
+  });
 }
 
 export async function shareVault(
@@ -498,41 +548,43 @@ export async function shareVault(
   role: TreeRole = "viewer",
   options?: OperationOptions,
 ): Promise<ShareResult> {
-  await storage.keySafe.requireReady({ signal: options?.signal });
-  validateMatrixRoomId(vaultId, "vault ID");
-  validateMatrixUserId(userId);
-  const client = storage.getClient();
-  const room = storage.getVaultRoom(vaultId);
-  if (!room || !isStorageVaultRoom(room)) throw new StorageError("vault not found");
+  return withOperationTimeout(options, async (signal) => {
+    await storage.keySafe.requireReady({ signal });
+    validateMatrixRoomId(vaultId, "vault ID");
+    validateMatrixUserId(userId);
+    const client = storage.getClient();
+    const room = storage.getVaultRoom(vaultId);
+    if (!room || !isStorageVaultRoom(room)) throw new StorageError("vault not found");
 
-  const membership = await storage.getRoomMembership(vaultId, userId, options);
-  if (membership === "ban") {
-    await withRateLimitRetry(
-      () => withMatrixMutationAbort(() => client.unban(vaultId, userId), options?.signal, "unban member"),
-      options?.signal,
-    );
-  }
-  if (membership !== "join") {
-    const verifyHistory = await prepareReaderHistorySharing(client, userId);
-    if (membership !== "invite") {
+    const membership = await storage.getRoomMembership(vaultId, userId, { ...options, signal });
+    if (membership === "ban") {
       await withRateLimitRetry(
-        () => withMatrixMutationAbort(() => client.invite(vaultId, userId), options?.signal, "invite member"),
-        options?.signal,
+        () => withMatrixMutationAbort(() => client.unban(vaultId, userId), signal, "unban member"),
+        signal,
       );
     }
-    await verifyHistory();
-  }
-  const desiredLevel = ROLE_LEVELS[role];
-  const currentLevel = powerLevelForUser(client, vaultId, userId);
-  if (currentLevel !== desiredLevel) {
-    await withRateLimitRetry(
-      () => withMatrixMutationAbort(() => client.setPowerLevel(vaultId, userId, desiredLevel), options?.signal, "set role"),
-      options?.signal,
-    );
-  }
-  await storage.refreshRoomState(vaultId, options);
-  const finalMembership = (await storage.getRoomMembership(vaultId, userId, options)) ?? "invite";
-  return { vaultId, userId, role, rootMembership: finalMembership };
+    if (membership !== "join") {
+      const verifyHistory = await prepareReaderHistorySharing(client, userId);
+      if (membership !== "invite") {
+        await withRateLimitRetry(
+          () => withMatrixMutationAbort(() => client.invite(vaultId, userId), signal, "invite member"),
+          signal,
+        );
+      }
+      await verifyHistory();
+    }
+    const desiredLevel = ROLE_LEVELS[role];
+    const currentLevel = powerLevelForUser(client, vaultId, userId);
+    if (currentLevel !== desiredLevel) {
+      await withRateLimitRetry(
+        () => withMatrixMutationAbort(() => client.setPowerLevel(vaultId, userId, desiredLevel), signal, "set role"),
+        signal,
+      );
+    }
+    await storage.refreshRoomState(vaultId, { ...options, signal });
+    const finalMembership = (await storage.getRoomMembership(vaultId, userId, { ...options, signal })) ?? "invite";
+    return { vaultId, userId, role, rootMembership: finalMembership };
+  });
 }
 
 export async function unshareVault(
@@ -541,16 +593,18 @@ export async function unshareVault(
   userId: string,
   options?: OperationOptions,
 ): Promise<UnshareResult> {
-  await storage.keySafe.requireReady({ signal: options?.signal });
-  validateMatrixRoomId(vaultId, "vault ID");
-  validateMatrixUserId(userId);
-  const client = storage.getClient();
-  await withRateLimitRetry(
-    () => withMatrixMutationAbort(() => client.ban(vaultId, userId, "Access removed"), options?.signal, "remove member"),
-    options?.signal,
-  );
-  await storage.refreshRoomState(vaultId, options);
-  return { vaultId, userId, removed: true };
+  return withOperationTimeout(options, async (signal) => {
+    await storage.keySafe.requireReady({ signal });
+    validateMatrixRoomId(vaultId, "vault ID");
+    validateMatrixUserId(userId);
+    const client = storage.getClient();
+    await withRateLimitRetry(
+      () => withMatrixMutationAbort(() => client.ban(vaultId, userId, "Access removed"), signal, "remove member"),
+      signal,
+    );
+    await storage.refreshRoomState(vaultId, { ...options, signal });
+    return { vaultId, userId, removed: true };
+  });
 }
 
 export async function getVaultDetails(
@@ -558,18 +612,20 @@ export async function getVaultDetails(
   vaultId: string,
   options?: OperationOptions,
 ): Promise<VaultDetails> {
-  await storage.keySafe.requireReady({ signal: options?.signal });
-  const room = storage.getVaultRoom(vaultId);
-  if (!room) throw new StorageError("vault not found");
-  const createEv = room.currentState.getStateEvents(EventType.RoomCreate, "");
-  const ts = createEv?.getTs();
-  const members = await storage.listMembers(vaultId, options);
-  return {
-    id: vaultId,
-    name: room.name || "Untitled vault",
-    createdAt: ts ? new Date(ts).toISOString() : null,
-    memberCount: members.length,
-  };
+  return withOperationTimeout(options, async (signal) => {
+    await storage.keySafe.requireReady({ signal });
+    const room = storage.getVaultRoom(vaultId);
+    if (!room) throw new StorageError("vault not found");
+    const createEv = room.currentState.getStateEvents(EventType.RoomCreate, "");
+    const ts = createEv?.getTs();
+    const members = await storage.listMembers(vaultId, { ...options, signal });
+    return {
+      id: vaultId,
+      name: room.name || "Untitled vault",
+      createdAt: ts ? new Date(ts).toISOString() : null,
+      memberCount: members.length,
+    };
+  });
 }
 
 export async function getFileDetails(
@@ -578,16 +634,18 @@ export async function getFileDetails(
   fileId: string,
   options?: OperationOptions,
 ): Promise<FileDetails> {
-  await storage.keySafe.requireReady({ signal: options?.signal });
-  const files = await storage.listVaultFiles(vaultId, options?.signal);
-  const entry = files.find((f) => f.id === fileId);
-  if (!entry) throw new StorageError("file not found");
-  return {
-    ownerUserId: entry.sender,
-    name: entry.path,
-    mimetype: entry.mimetype,
-    size: entry.size,
-    createdAt: entry.createdTs ? new Date(entry.createdTs).toISOString() : null,
-    updatedAt: entry.updatedTs ? new Date(entry.updatedTs).toISOString() : null,
-  };
+  return withOperationTimeout(options, async (signal) => {
+    await storage.keySafe.requireReady({ signal });
+    const files = await storage.listVaultFiles(vaultId, signal);
+    const entry = files.find((f) => f.id === fileId);
+    if (!entry) throw new StorageError("file not found");
+    return {
+      ownerUserId: entry.sender,
+      name: entry.path,
+      mimetype: entry.mimetype,
+      size: entry.size,
+      createdAt: entry.createdTs ? new Date(entry.createdTs).toISOString() : null,
+      updatedAt: entry.updatedTs ? new Date(entry.updatedTs).toISOString() : null,
+    };
+  });
 }

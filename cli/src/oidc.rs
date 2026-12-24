@@ -8,6 +8,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, Method, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::Digest;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
@@ -18,6 +19,18 @@ pub fn http() -> Result<Client> {
         .user_agent("telecrypt-io/".to_owned() + env!("CARGO_PKG_VERSION"))
         .build()
         .context("cannot initialize HTTPS client")
+}
+
+/// Media transfer client: bounded connect and read-idle timeouts without a 30s total ceiling
+/// so 128 MiB uploads and downloads succeed on modest links while stalled connections fail.
+pub fn media_http() -> Result<Client> {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(60))
+        .user_agent("telecrypt-io/".to_owned() + env!("CARGO_PKG_VERSION"))
+        .build()
+        .context("cannot initialize media HTTPS client")
 }
 
 pub fn endpoint(value: &str) -> Result<Url> {
@@ -490,7 +503,8 @@ pub(super) async fn login_with_opener(
                 .context("cannot inspect OAuth callback")?
         );
         session.client_id = register_client(&client, &session.authority, &redirect).await?;
-        let (challenge, verifier) = oauth2::PkceCodeChallenge::new_random_sha256();
+        let verifier = random_id(32)?;
+        let challenge = URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()));
         let state = random_id(32)?;
         let mut auth = endpoint(&session.authority.authorization_endpoint)?;
         let scope = format!(
@@ -550,7 +564,7 @@ pub(super) async fn login_with_opener(
                     ("client_id", &session.client_id),
                     ("redirect_uri", &redirect),
                     ("code", &code),
-                    ("code_verifier", verifier.secret()),
+                    ("code_verifier", verifier.as_str()),
                 ])
                 .send()
                 .await

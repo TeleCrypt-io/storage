@@ -58,12 +58,15 @@ import {
 import { DecryptionKeySafe, type KeySafePersistenceOptions } from "./key-safe.js";
 import { deleteOwnedMedia, redactFile } from "./media.js";
 
+export type UploadReceiptStatus = "uploading" | "uncertain" | "backup-pending";
+
 export interface UploadReceipt {
   treeId: string;
   mediaId: string;
   fileId?: string;
   metadataEventId?: string;
   transactionId?: string;
+  status?: UploadReceiptStatus;
 }
 
 export type UploadReceiptWriter = (receipt: UploadReceipt | null) => void | Promise<void>;
@@ -113,7 +116,8 @@ export interface MatrixRequestOptions {
 }
 
 const MATRIX_HTTP_TIMEOUT_MS = 30_000;
-const MEDIA_TIMEOUT_MS = 30_000;
+const MATRIX_JSON_MAX_BYTES = 16 * 1024 * 1024;
+const MEDIA_IDLE_TIMEOUT_MS = 30_000;
 const RECOVERY_CRYPTO_TIMEOUT_MS = 60_000;
 const ROOM_SYNC_TIMEOUT_MS = 15_000;
 
@@ -243,11 +247,11 @@ export function withTreeMutation<T>(
     });
 }
 
-export function boundedMatrixFetch(fetchFn: typeof fetch): typeof fetch {
+export function boundedMatrixFetch(fetchFn: typeof fetch, maxBytes = MATRIX_JSON_MAX_BYTES): typeof fetch {
   return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const response = await fetchFn(input, init);
     const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-    const body = await readResponseBody(response, signal);
+    const body = await readResponseBody(response, signal, {}, maxBytes);
     if (!response.body) return response;
     if (response.status === 204 || response.status === 205 || response.status === 304) {
       if (body.bytes.byteLength !== 0) {
@@ -360,7 +364,10 @@ export class TeleCryptIOStorage {
       );
       progress("Encryption ready — opening secure store…");
       const storage = new TeleCryptIOStorage(client, opts, opts);
-      if (opts.startClient === false) {
+      if (opts.startClient === true) {
+        syncOwnsCleanup = true;
+        await storage.startSync(opts.signal);
+      } else {
         const crypto = client.getCrypto();
         if (crypto) {
           await TeleCryptIOStorage.withTimeout(
@@ -370,9 +377,6 @@ export class TeleCryptIOStorage {
             opts.signal,
           );
         }
-      } else {
-        syncOwnsCleanup = true;
-        await storage.startSync(opts.signal);
       }
       return storage;
     } catch (error) {
@@ -593,6 +597,7 @@ export class TeleCryptIOStorage {
 
   /** Creates a single encrypted Matrix vault room matching rust-cli vault::create_content 1-to-1. */
   async createVaultRoom(name: string, signal?: AbortSignal): Promise<{ id: string; name: string }> {
+    await this.keySafe.requireReady({ signal });
     validateName(name, "vault name");
     return withTreeMutation(this.client, async (s) => {
       const payload = {
@@ -654,13 +659,9 @@ export class TeleCryptIOStorage {
     }, signal);
   }
 
-  /** Lists active encrypted files in a vault by folding room history oldest-to-newest (matching rust-cli files.rs). */
-  async listVaultFiles(vaultId: string, signal?: AbortSignal): Promise<VaultFileEntry[]> {
-    validateMatrixRoomId(vaultId, "vault ID");
-    const room = this.getVaultRoom(vaultId);
-    if (!room) throw new StorageError("vault not found");
-
+  private async readAllVaultHistory(vaultId: string, signal?: AbortSignal): Promise<Array<Record<string, unknown>>> {
     const rawEvents: Array<Record<string, unknown>> = [];
+    const seenTokens = new Set<string>();
     let fromToken: string | undefined;
     for (;;) {
       if (signal?.aborted) throw new StorageError("operation cancelled");
@@ -676,15 +677,21 @@ export class TeleCryptIOStorage {
       });
       const chunk = Array.isArray(page?.chunk) ? page.chunk : [];
       rawEvents.push(...chunk);
-      if (!page?.end || chunk.length === 0 || page.end === fromToken) break;
+      if (!page?.end) break;
+      if (page.end === fromToken) {
+        throw new StorageError("Matrix pagination did not advance; complete history cannot be established");
+      }
+      if (seenTokens.has(page.end)) {
+        throw new StorageError("Matrix pagination repeated a token; complete history cannot be established");
+      }
+      seenTokens.add(page.end);
       fromToken = page.end;
     }
+    return rawEvents;
+  }
 
+  private collectRedactedIds(rawEvents: readonly Record<string, unknown>[]): Set<string> {
     const redacted = new Set<string>();
-    const decrypted: MatrixEvent[] = [];
-    const mapper = this.client.getEventMapper();
-    const crypto = this.client.getCrypto();
-
     for (const raw of rawEvents) {
       const eventId = typeof raw.event_id === "string" ? raw.event_id : undefined;
       if (isRecord(raw.unsigned) && isRecord(raw.unsigned.redacted_because) && eventId) {
@@ -698,8 +705,131 @@ export class TeleCryptIOStorage {
               ? raw.content.redacts
               : undefined;
         if (target) redacted.add(target);
+      }
+    }
+    return redacted;
+  }
+
+  /**
+   * Strict destructive emptiness check matching rust-cli files::contains_active_files:
+   * reads complete paginated history, rejects undecryptable events, and rejects any unredacted
+   * encrypted or plaintext m.file attachment before allowing vault deletion.
+   */
+  async assertVaultEmpty(vaultId: string, signal?: AbortSignal): Promise<void> {
+    await this.keySafe.requireReady({ signal });
+    validateMatrixRoomId(vaultId, "vault ID");
+    const room = this.getVaultRoom(vaultId);
+    if (!room) throw new StorageError("vault not found");
+
+    const rawEvents = await this.readAllVaultHistory(vaultId, signal);
+    const redacted = this.collectRedactedIds(rawEvents);
+    const mapper = this.client.getEventMapper();
+
+    for (const raw of rawEvents) {
+      const eventId = typeof raw.event_id === "string" ? raw.event_id : undefined;
+      if (!eventId) {
+        throw new StorageError("room history contains an event with no ID");
+      }
+      if (redacted.has(eventId)) continue;
+      if (raw.type === EventType.RoomRedaction) continue;
+
+      if (raw.type === EventType.RoomMessageEncrypted) {
+        const ev = mapper(raw as never);
+        await this.client.decryptEventIfNeeded(ev);
+        if (ev.isRedacted()) continue;
+        if (ev.isDecryptionFailure()) {
+          throw new UndecryptableFileError();
+        }
+        if (ev.getType() === EventType.RoomMessage) {
+          const content = ev.getContent();
+          const relates = isRecord(content?.["m.relates_to"]) ? content["m.relates_to"] : undefined;
+          if (isRecord(content) && content.msgtype === MsgType.File && relates?.rel_type !== "m.replace") {
+            throw new StorageError("cannot delete a nonempty vault; delete its files first");
+          }
+        }
         continue;
       }
+
+      if (raw.type === EventType.RoomMessage && isRecord(raw.content)) {
+        const relates = isRecord(raw.content["m.relates_to"]) ? raw.content["m.relates_to"] : undefined;
+        if (raw.content.msgtype === MsgType.File && relates?.rel_type !== "m.replace") {
+          throw new StorageError("cannot delete a nonempty vault; delete its files first");
+        }
+      }
+    }
+  }
+
+  /** Reconciles an uncertain upload receipt against full room history using transactionId / mediaId. */
+  async reconcileUploadReceipt(receipt: UploadReceipt, signal?: AbortSignal): Promise<UploadReceipt> {
+    await this.keySafe.requireReady({ signal });
+    validateMatrixRoomId(receipt.treeId, "vault ID");
+    if (receipt.fileId) {
+      return {
+        ...receipt,
+        metadataEventId: receipt.metadataEventId ?? receipt.fileId,
+        status: "backup-pending",
+      };
+    }
+    const self = this.client.getUserId();
+    if (!self) throw new StorageError("Matrix user identity is unavailable");
+    const room = this.getVaultRoom(receipt.treeId);
+    if (!room) return { ...receipt, status: receipt.status ?? "uploading" };
+
+    const rawEvents = await this.readAllVaultHistory(receipt.treeId, signal);
+    const redacted = this.collectRedactedIds(rawEvents);
+    const mapper = this.client.getEventMapper();
+
+    for (const raw of rawEvents) {
+      const eventId = typeof raw.event_id === "string" ? raw.event_id : undefined;
+      if (!eventId || redacted.has(eventId) || raw.sender !== self) continue;
+      if (
+        receipt.transactionId &&
+        isRecord(raw.unsigned) &&
+        raw.unsigned.transaction_id === receipt.transactionId
+      ) {
+        return {
+          ...receipt,
+          fileId: eventId,
+          metadataEventId: eventId,
+          status: "backup-pending",
+        };
+      }
+      if (raw.type !== EventType.RoomMessageEncrypted) continue;
+      const ev = mapper(raw as never);
+      await this.client.decryptEventIfNeeded(ev);
+      if (ev.isDecryptionFailure() || ev.isRedacted() || ev.getType() !== EventType.RoomMessage) continue;
+      const content = ev.getContent();
+      if (
+        isRecord(content) &&
+        content.msgtype === MsgType.File &&
+        isRecord(content.file) &&
+        content.file.url === receipt.mediaId
+      ) {
+        return {
+          ...receipt,
+          fileId: eventId,
+          metadataEventId: eventId,
+          status: "backup-pending",
+        };
+      }
+    }
+    return { ...receipt, status: "uploading" };
+  }
+
+  /** Lists active encrypted files in a vault by folding room history oldest-to-newest (matching rust-cli files.rs). */
+  async listVaultFiles(vaultId: string, signal?: AbortSignal): Promise<VaultFileEntry[]> {
+    await this.keySafe.requireReady({ signal });
+    validateMatrixRoomId(vaultId, "vault ID");
+    const room = this.getVaultRoom(vaultId);
+    if (!room) throw new StorageError("vault not found");
+
+    const rawEvents = await this.readAllVaultHistory(vaultId, signal);
+    const redacted = this.collectRedactedIds(rawEvents);
+    const decrypted: MatrixEvent[] = [];
+    const mapper = this.client.getEventMapper();
+    const crypto = this.client.getCrypto();
+
+    for (const raw of rawEvents) {
       if (raw.type !== EventType.RoomMessageEncrypted) continue;
       const ev = mapper(raw as never);
       await this.client.decryptEventIfNeeded(ev);
@@ -778,6 +908,7 @@ export class TeleCryptIOStorage {
     validatePath(path, "file path");
     validateMimetype(mimetype);
     if (data.byteLength > MAX_MEDIA_FILE_BYTES) throw new FileTooLargeError();
+    await this.keySafe.requireReady({ signal });
 
     const encrypted = await encryptAttachment(data);
     if (signal?.aborted) throw new StorageError("operation cancelled");
@@ -791,7 +922,7 @@ export class TeleCryptIOStorage {
         "/create",
         undefined,
         {},
-        { prefix: "/_matrix/media/v1", abortSignal: s, localTimeoutMs: MEDIA_TIMEOUT_MS },
+        { prefix: "/_matrix/media/v1", abortSignal: s, localTimeoutMs: MATRIX_HTTP_TIMEOUT_MS },
       );
       const rawUri = allocated?.content_uri;
       const mxcMatch = typeof rawUri === "string" ? /^mxc:\/\/([^/]+)\/([A-Za-z]{24})$/u.exec(rawUri) : null;
@@ -799,7 +930,7 @@ export class TeleCryptIOStorage {
       const mediaUri: string = rawUri;
 
       const txnId = this.client.makeTxnId();
-      const receipt: UploadReceipt = { treeId: vaultId, mediaId: mediaUri, transactionId: txnId };
+      const receipt: UploadReceipt = { treeId: vaultId, mediaId: mediaUri, transactionId: txnId, status: "uploading" };
       await onReceipt?.(receipt);
 
       const uploadUrl = new URL(
@@ -867,6 +998,8 @@ export class TeleCryptIOStorage {
         file: fileInfo,
       };
 
+      receipt.status = "uncertain";
+      await onReceipt?.({ ...receipt });
       let sendRes: { event_id?: unknown };
       try {
         sendRes = await withMatrixMutationAbort(
@@ -880,12 +1013,14 @@ export class TeleCryptIOStorage {
       const eventId = validateMatrixEventId(sendRes?.event_id, "file upload event ID");
       receipt.fileId = eventId;
       receipt.metadataEventId = eventId;
-      await onReceipt?.(receipt);
+      receipt.status = "backup-pending";
+      await onReceipt?.({ ...receipt });
       return { eventId, receipt };
     }, signal);
   }
 
   async renameVaultFile(vaultId: string, fileId: string, newPath: string, signal?: AbortSignal): Promise<string> {
+    await this.keySafe.requireReady({ signal });
     validateMatrixRoomId(vaultId, "vault ID");
     validateMatrixEventId(fileId, "file event ID");
     validatePath(newPath, "file path");
@@ -926,6 +1061,7 @@ export class TeleCryptIOStorage {
     options?: MatrixRequestOptions,
   ): Promise<void> {
     const signal = options?.signal ?? options?.abortSignal;
+    await this.keySafe.requireReady({ signal });
     if (signal?.aborted) throw new StorageError("operation cancelled");
     await deleteOwnedMedia(this.client, mediaId, signal);
     if (fileId) {
@@ -955,6 +1091,7 @@ export class TeleCryptIOStorage {
     if (typeof mxcUrl !== "string" || !mxcUrl.startsWith("mxc://")) {
       throw new StorageError("encrypted file message is invalid or unavailable");
     }
+    await this.keySafe.requireReady({ signal });
 
     let accessToken = this.client.getAccessToken();
     validateMatrixToken(accessToken);
@@ -966,12 +1103,6 @@ export class TeleCryptIOStorage {
       throw new Error("media download failed: untrusted origin");
     }
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), MEDIA_TIMEOUT_MS);
-    const onAbort = () => controller.abort(signal?.reason);
-    if (signal?.aborted) onAbort();
-    else signal?.addEventListener("abort", onAbort, { once: true });
-
     const deadlineError = (): Error =>
       signal?.aborted ? new StorageError("operation cancelled") : new Error("media download timed out");
 
@@ -980,15 +1111,26 @@ export class TeleCryptIOStorage {
     let redirects = 0;
     try {
       for (;;) {
-        const res = await raceWithAbort(
-          fetch(currentUrl, {
-            redirect: "manual",
-            signal: controller.signal,
-            headers: { Authorization: `Bearer ${accessToken}` },
-          }),
-          controller.signal,
-          deadlineError,
-        );
+        const headerController = new AbortController();
+        const headerTimeout = setTimeout(() => headerController.abort(), MEDIA_IDLE_TIMEOUT_MS);
+        const onOuterAbort = () => headerController.abort(signal?.reason);
+        if (signal?.aborted) onOuterAbort();
+        else signal?.addEventListener("abort", onOuterAbort, { once: true });
+        let res: Response;
+        try {
+          res = await raceWithAbort(
+            fetch(currentUrl, {
+              redirect: "manual",
+              signal: headerController.signal,
+              headers: { Authorization: `Bearer ${accessToken}` },
+            }),
+            headerController.signal,
+            deadlineError,
+          );
+        } finally {
+          clearTimeout(headerTimeout);
+          signal?.removeEventListener("abort", onOuterAbort);
+        }
         if ([301, 302, 303, 307, 308].includes(res.status)) {
           const location = res.headers.get("location");
           cancelResponseBody(res);
@@ -1004,7 +1146,10 @@ export class TeleCryptIOStorage {
           continue;
         }
         if (!res.ok) {
-          const body = await readResponseBody(res, controller.signal).catch((e) => {
+          const body = await readResponseBody(res, signal, {
+            idleTimeoutMs: MEDIA_IDLE_TIMEOUT_MS,
+            abortError: deadlineError,
+          }, MATRIX_JSON_MAX_BYTES).catch((e) => {
             if (e instanceof ResponseBodyReadError) {
               throw new Error(sanitizeDiagnosticText(new TextDecoder().decode(partialResponseBody(e))) || `media download failed: ${res.status}`);
             }
@@ -1021,7 +1166,16 @@ export class TeleCryptIOStorage {
             }
             if (expired) {
               retriedAuth = true;
-              await raceWithAbort(this.client.whoami(), controller.signal, deadlineError);
+              const whoamiAbort = new AbortController();
+              const whoamiTimer = setTimeout(() => whoamiAbort.abort(), MATRIX_HTTP_TIMEOUT_MS);
+              const onWhoamiAbort = () => whoamiAbort.abort(signal?.reason);
+              signal?.addEventListener("abort", onWhoamiAbort, { once: true });
+              try {
+                await raceWithAbort(this.client.whoami(), whoamiAbort.signal, deadlineError);
+              } finally {
+                clearTimeout(whoamiTimer);
+                signal?.removeEventListener("abort", onWhoamiAbort);
+              }
               if (signal?.aborted) throw new StorageError("operation cancelled");
               accessToken = this.client.getAccessToken();
               validateMatrixToken(accessToken);
@@ -1033,7 +1187,10 @@ export class TeleCryptIOStorage {
         if (!res.body) {
           throw new Error("media download failed: empty response body");
         }
-        const body = await readMediaResponseBody(res, MAX_MEDIA_FILE_BYTES, controller.signal);
+        const body = await readMediaResponseBody(res, MAX_MEDIA_FILE_BYTES, signal, {
+          idleTimeoutMs: MEDIA_IDLE_TIMEOUT_MS,
+          abortError: deadlineError,
+        });
         ciphertext = body.bytes.buffer;
         break;
       }
@@ -1041,9 +1198,6 @@ export class TeleCryptIOStorage {
       if (signal?.aborted) throw new StorageError("operation cancelled", { cause: sanitizeDiagnosticError(error) });
       if (error instanceof FileTooLargeError) throw error;
       throw error instanceof Error ? error : new Error("media download failed");
-    } finally {
-      clearTimeout(timeout);
-      signal?.removeEventListener("abort", onAbort);
     }
 
     let plaintext: ArrayBuffer;

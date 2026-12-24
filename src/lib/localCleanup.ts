@@ -7,7 +7,13 @@ const identity = (target: CleanupTarget) => JSON.stringify([target.homeserver, t
 function obligations(): CleanupTarget[] {
   const raw = localStorage.getItem(KEY);
   if (!raw) return [];
-  const targets: unknown = JSON.parse(raw);
+  let targets: unknown;
+  try {
+    targets = JSON.parse(raw);
+  } catch {
+    localStorage.removeItem(KEY);
+    return [];
+  }
   if (
     !Array.isArray(targets) ||
     targets.some((t) => !t || typeof t.homeserver !== "string" || typeof t.userId !== "string" || typeof t.deviceId !== "string")

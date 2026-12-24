@@ -220,12 +220,14 @@ async fn run(cli: Cli, profile: &Profile) -> Result<Value> {
                 },
         } => Ok(json!({"uploads":files::receipts(profile)?})),
         Command::Storage { command } => {
-            let initial_sync = !matches!(
-                command,
-                Storage::KeySafe {
-                    command: KeySafe::Restore { .. }
-                }
-            );
+            let local_ready = keysafe::local(profile)?.ready;
+            let initial_sync = local_ready
+                && !matches!(
+                    command,
+                    Storage::KeySafe {
+                        command: KeySafe::Restore { .. }
+                    }
+                );
             let opened = Opened::open_with_sync(profile, initial_sync).await?;
             let result = async {
                 match command {
@@ -329,6 +331,9 @@ fn execute(cli: Cli, profile: &Profile) -> Result<Value> {
         Command::Register(_)
             | Command::Storage {
                 command: Storage::Login { .. }
+                    | Storage::File {
+                        command: FileCommand::Upload { .. } | FileCommand::Download { .. }
+                    }
             }
     ) {
         900

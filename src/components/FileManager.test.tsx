@@ -27,6 +27,7 @@ vi.mock("../lib/core", async () => {
     renameVault: vi.fn(),
     deleteVault: vi.fn(),
     uploadFile: vi.fn(),
+    reconcileUploadReceipt: vi.fn(),
     cleanupFileUpload: vi.fn(),
   };
 });
@@ -76,6 +77,7 @@ beforeEach(() => {
   vi.mocked(core.getTreeActionCapabilities).mockReturnValue(ALL_TREE_ACTIONS);
   vi.mocked(core.listFiles).mockResolvedValue([]);
   vi.mocked(core.listMembers).mockResolvedValue([]);
+  vi.mocked(core.reconcileUploadReceipt).mockImplementation(async (_storage, receipt) => ({ ...receipt, status: "uploading" }));
 });
 
 afterEach(() => {
@@ -198,7 +200,7 @@ describe("FileManager refresh identity", () => {
 
     expect(screen.getByTestId("rename-vault")).toBeInTheDocument();
     await act(async () => {
-      matrixEvents.emit("sync", "SYNCING");
+      matrixEvents.emit("Room.name", { roomId: "!vault:localhost" });
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -292,7 +294,7 @@ describe("FileManager refresh identity", () => {
     expect(screen.getByTestId("delete-vault")).toBeInTheDocument();
 
     await act(async () => {
-      matrixEvents.emit("sync", "SYNCING");
+      matrixEvents.emit("Room.name", { roomId: "!vault:localhost" });
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -346,7 +348,7 @@ describe("FileManager refresh identity", () => {
     expect(screen.getByTestId("vault-detail")).toHaveAttribute("data-vault-id", "!vault:localhost");
 
     await act(async () => {
-      matrixEvents.emit("sync", "SYNCING");
+      matrixEvents.emit("Room.myMembership", { roomId: "!vault:localhost" });
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -450,7 +452,7 @@ describe("FileManager refresh identity", () => {
 
     for (let i = 0; i < 2; i += 1) {
       await act(async () => {
-        matrixEvents.emit("sync", "SYNCING");
+        matrixEvents.emit("Room.myMembership", { roomId: created.id });
         await Promise.resolve();
         await Promise.resolve();
       });
@@ -554,7 +556,7 @@ describe("FileManager refresh identity", () => {
     await flush();
     expect(within(screen.getByTestId("vault-list")).getByText("Local name")).toBeInTheDocument();
     snapshot = [{ id: "!created:localhost", name: "Changed elsewhere" }];
-    await act(async () => matrixEvents.emit("sync", "SYNCING"));
+    await act(async () => matrixEvents.emit("Room.name", { roomId: "!created:localhost" }));
     expect(screen.queryByText("Local name")).not.toBeInTheDocument();
     expect(within(screen.getByTestId("vault-list")).getByText("Changed elsewhere")).toBeInTheDocument();
   });
@@ -568,18 +570,29 @@ describe("FileManager refresh identity", () => {
     await flush();
     fireEvent.click(screen.getByTestId("create-vault"));
     await flush();
-    await act(async () => matrixEvents.emit("sync", "SYNCING"));
+    await act(async () => matrixEvents.emit("Room.name", { roomId: "!vault:localhost" }));
     expect(screen.getByTestId("vault-list-error")).toHaveTextContent("Creation may have completed");
     vi.mocked(core.listVaults).mockRejectedValueOnce(new Error("List unavailable"));
-    await act(async () => matrixEvents.emit("sync", "SYNCING"));
+    await act(async () => matrixEvents.emit("Room.name", { roomId: "!vault:localhost" }));
     expect(screen.getByTestId("vault-list-error")).toHaveTextContent("Creation may have completed");
     expect(screen.getByTestId("vault-list-error")).toHaveTextContent("List unavailable");
-    await act(async () => matrixEvents.emit("sync", "SYNCING"));
+    await act(async () => matrixEvents.emit("Room.name", { roomId: "!vault:localhost" }));
     expect(screen.getByTestId("vault-list-error")).toHaveTextContent("Creation may have completed");
     expect(screen.getByTestId("vault-list-error")).not.toHaveTextContent("List unavailable");
   });
 
-  it("retains exact partial-upload cleanup across navigation, reload, and a failed cleanup", async () => {
+  it("ignores idle sync ticks without triggering redundant vault refreshes", async () => {
+    const storage = fakeStorage("shared");
+    vi.mocked(core.listVaults).mockResolvedValue([{ id: "!vault:localhost", name: "Shared" }]);
+    useStorageMock.mockReturnValue({ storage } as never);
+    render(<FileManager />);
+    await flush();
+    expect(core.listVaults).toHaveBeenCalledTimes(1);
+    await act(async () => matrixEvents.emit("sync", "SYNCING"));
+    expect(core.listVaults).toHaveBeenCalledTimes(1);
+  });
+
+  it("retains unacknowledged partial-upload cleanup across reload, never offers cleanup for committed backup-pending uploads", async () => {
     const storage = fakeStorage("shared");
     const session = {
       homeserver: "http://localhost:8008", userId: "@alice:localhost:8008",
@@ -588,7 +601,11 @@ describe("FileManager refresh identity", () => {
     const vault = { id: "!vault:localhost", name: "Vault" };
     vi.mocked(core.listVaults).mockResolvedValue([vault]);
     vi.mocked(core.getVaultDetails).mockResolvedValue({ ...vault, createdAt: null, memberCount: 1 });
-    const failure = Object.assign(new core.MutationPartialError("file upload", ["mxc://localhost/media", "$attachment:localhost"]), { treeId: "!vault:localhost" });
+    const failure = new core.UploadPartialError(
+      "incomplete",
+      { treeId: "!vault:localhost", mediaId: "mxc://localhost/media", transactionId: "txn-1", status: "uncertain" },
+      new Error("network timeout"),
+    );
     vi.mocked(core.uploadFile).mockRejectedValueOnce(failure);
     vi.mocked(core.cleanupFileUpload).mockRejectedValueOnce(new Error("Cleanup unavailable")).mockResolvedValue(undefined);
     useStorageMock.mockReturnValue({ storage, session } as never);
@@ -599,19 +616,63 @@ describe("FileManager refresh identity", () => {
     Object.defineProperty(file, "webkitRelativePath", { value: "nested/data.txt" });
     await user.upload(screen.getByTestId("folder-input"), file);
     expect(await screen.findByTestId("cleanup-upload")).toBeEnabled();
-    const receipt = { treeId: "!vault:localhost", mediaId: "mxc://localhost/media", fileId: "$attachment:localhost" };
+    const receipt = { treeId: "!vault:localhost", mediaId: "mxc://localhost/media", transactionId: "txn-1", status: "uncertain" };
     expect(loadPendingUploads(session)).toEqual([receipt]);
     await user.click(screen.getByTestId("nav-up"));
     expect(screen.getByTestId("cleanup-upload")).toBeInTheDocument();
     view.unmount();
-    render(<FileManager />);
+    const reloaded = render(<FileManager />);
     await user.click(await screen.findByTestId("cleanup-upload"));
     expect(await screen.findByTestId("upload-cleanup-error")).toHaveTextContent("Cleanup unavailable");
     expect(loadPendingUploads(session)).toEqual([receipt]);
-    expect(core.cleanupFileUpload).toHaveBeenLastCalledWith(storage, receipt.treeId, receipt.mediaId, receipt.fileId, { signal: undefined });
+    expect(core.cleanupFileUpload).toHaveBeenLastCalledWith(storage, receipt.treeId, receipt.mediaId, undefined, { signal: undefined });
     await user.click(screen.getByTestId("cleanup-upload"));
     await waitFor(() => expect(screen.queryByTestId("pending-upload-cleanup")).not.toBeInTheDocument());
     expect(loadPendingUploads(session)).toEqual([]);
+    reloaded.unmount();
+
+    // A committed backup-pending receipt persisted across reload must NEVER show destructive cleanup.
+    window.localStorage.setItem(
+      `telecrypt-io-ui:pending-uploads:${JSON.stringify([session.homeserver, session.userId])}`,
+      JSON.stringify([{ treeId: "!vault:localhost", mediaId: "mxc://localhost/committed", fileId: "$committed", status: "backup-pending" }]),
+    );
+    render(<FileManager />);
+    await flush();
+    expect(screen.queryByTestId("cleanup-upload")).not.toBeInTheDocument();
+  });
+
+  it("promotes an uncertain upload found on server to key-backup retry instead of deleting it", async () => {
+    const storage = {
+      ...fakeStorage("reconcile"),
+      getClient: () => ({
+        ...matrixEvents,
+        getHomeserverUrl: () => "http://localhost:8008",
+        getUserId: () => "@alice:localhost:8008",
+        getDeviceId: () => "DEVICE1",
+      }),
+    } as unknown as TeleCryptIOStorage;
+    const session = {
+      homeserver: "http://localhost:8008", userId: "@alice:localhost:8008",
+      deviceId: "DEVICE1", accessToken: "access", refreshToken: "refresh", oidcClientId: "client",
+    };
+    const receipt = { treeId: "!vault:localhost", mediaId: "mxc://localhost/uncertain", transactionId: "txn-9", status: "uncertain" as const };
+    window.localStorage.setItem(
+      `telecrypt-io-ui:pending-uploads:${JSON.stringify([session.homeserver, session.userId])}`,
+      JSON.stringify([receipt]),
+    );
+    vi.mocked(core.reconcileUploadReceipt).mockResolvedValueOnce({
+      ...receipt,
+      fileId: "$landed",
+      metadataEventId: "$landed",
+      status: "backup-pending",
+    });
+    useStorageMock.mockReturnValue({ storage, session } as never);
+    render(<FileManager />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByTestId("cleanup-upload"));
+    await waitFor(() => expect(screen.queryByTestId("cleanup-upload")).not.toBeInTheDocument());
+    expect(core.cleanupFileUpload).not.toHaveBeenCalled();
+    expect(screen.getByTestId("retry-key-backup")).toBeInTheDocument();
   });
 
   it("cleans up an orphan receipt without an attachment event", async () => {
@@ -657,9 +718,9 @@ describe("FileManager refresh identity", () => {
     useStorageMock.mockReturnValue({ storage: fakeStorage("bob"), session: other } as never);
     view.rerender(<FileManager />);
     await flush();
-    upload.reject(Object.assign(new core.MutationPartialError("file upload", ["mxc://localhost/late", "$late:localhost"]), { treeId: vault.id }));
+    upload.reject(new core.UploadPartialError("incomplete", { treeId: vault.id, mediaId: "mxc://localhost/late", transactionId: "txn-late", status: "uncertain" }, new Error("aborted")));
     await waitFor(() => expect(loadPendingUploads(session)).toEqual([
-      { treeId: vault.id, mediaId: "mxc://localhost/late", fileId: "$late:localhost" },
+      { treeId: vault.id, mediaId: "mxc://localhost/late", transactionId: "txn-late", status: "uncertain" },
     ]));
     expect(loadPendingUploads(other)).toEqual([]);
     expect(screen.queryByTestId("cleanup-upload")).not.toBeInTheDocument();
@@ -677,7 +738,7 @@ describe("FileManager refresh identity", () => {
     fireEvent.keyDown(screen.getByTestId("rename-vault-input"), { key: "Escape" });
     expect(within(screen.getByTestId("vault-list")).getByText("Already renamed elsewhere")).toBeInTheDocument();
     vi.mocked(core.listVaults).mockResolvedValue([]);
-    await act(async () => matrixEvents.emit("sync", "SYNCING"));
+    await act(async () => matrixEvents.emit("Room.myMembership", { roomId: "!created:localhost" }));
     expect(screen.queryByTestId("vault-item")).not.toBeInTheDocument();
     expect(screen.queryByTestId("vault-detail")).not.toBeInTheDocument();
   });

@@ -47,10 +47,11 @@ jobs:
         shell: bash
         env:
           RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
-        run: >-
-          bash scripts/select-storage-release.sh
-          "$GITHUB_EVENT_NAME" "$GITHUB_REF" "$GITHUB_SHA"
-          "$DEPLOY_ENV" "$RELEASE_TAG_INPUT" >>"$GITHUB_OUTPUT"
+        run: |
+          bash scripts/select-storage-release.sh \
+            "$GITHUB_EVENT_NAME" "$GITHUB_REF" "$GITHUB_SHA" \
+            "$DEPLOY_ENV" "$RELEASE_TAG_INPUT" >>"$GITHUB_OUTPUT"
+          printf 'deploy_env=%s\n' "$DEPLOY_ENV" >>"$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v7.0.1
         with:
@@ -114,17 +115,17 @@ jobs:
           if-no-files-found: error
 
     outputs:
+      deploy_env: ${{ steps.selection.outputs.deploy_env }}
       source_sha: ${{ steps.selection.outputs.source_sha }}
       source_ref: ${{ steps.selection.outputs.metadata_source_ref }}
 
-  upload:
+  upload-stage:
     needs: prepare
+    if: needs.prepare.outputs.deploy_env == 'stage'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
-    env:
-      DEPLOY_ENV: ${{ github.event_name == 'push' && 'stage' || inputs.environment || 'stage' }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -133,13 +134,16 @@ jobs:
         with:
           name: prepared-site
           path: prepared/
-      - name: Upload the verified static site
+      - name: Upload the verified Stage static site
         env:
-          AWS_ACCESS_KEY_ID: ${{ env.DEPLOY_ENV == 'stage' && secrets.UPCLOUD_STAGE_ACCESS_KEY_ID || secrets.UPCLOUD_PRODUCTION_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ env.DEPLOY_ENV == 'stage' && secrets.UPCLOUD_STAGE_SECRET_ACCESS_KEY || secrets.UPCLOUD_PRODUCTION_SECRET_ACCESS_KEY }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.UPCLOUD_STAGE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.UPCLOUD_STAGE_SECRET_ACCESS_KEY }}
           SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
           SOURCE_METADATA_REF: ${{ needs.prepare.outputs.source_ref }}
         run: |
+          set -euo pipefail
+          test -n "${AWS_ACCESS_KEY_ID:-}"
+          test -n "${AWS_SECRET_ACCESS_KEY:-}"
           export AWS_DEFAULT_REGION=europe-2
           export AWS_EC2_METADATA_DISABLED=true
           export AWS_CONFIG_FILE="$RUNNER_TEMP/upcloud-aws-config"
@@ -152,4 +156,43 @@ jobs:
             addressing_style = path
             signature_version = s3v4
           EOF
-          bash scripts/publish-storage-release.sh "$DEPLOY_ENV" "$SOURCE_SHA" "$SOURCE_METADATA_REF" prepared
+          bash scripts/publish-storage-release.sh stage "$SOURCE_SHA" "$SOURCE_METADATA_REF" prepared
+
+  upload-production:
+    needs: prepare
+    if: needs.prepare.outputs.deploy_env == 'production'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: prepared-site
+          path: prepared/
+      - name: Upload the verified Production static site
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.UPCLOUD_PRODUCTION_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.UPCLOUD_PRODUCTION_SECRET_ACCESS_KEY }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          SOURCE_METADATA_REF: ${{ needs.prepare.outputs.source_ref }}
+        run: |
+          set -euo pipefail
+          test -n "${AWS_ACCESS_KEY_ID:-}"
+          test -n "${AWS_SECRET_ACCESS_KEY:-}"
+          export AWS_DEFAULT_REGION=europe-2
+          export AWS_EC2_METADATA_DISABLED=true
+          export AWS_CONFIG_FILE="$RUNNER_TEMP/upcloud-aws-config"
+          cat >"$AWS_CONFIG_FILE" <<'EOF'
+          [default]
+          region = europe-2
+          request_checksum_calculation = when_required
+          response_checksum_validation = when_required
+          s3 =
+            addressing_style = path
+            signature_version = s3v4
+          EOF
+          bash scripts/publish-storage-release.sh production "$SOURCE_SHA" "$SOURCE_METADATA_REF" prepared
