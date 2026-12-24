@@ -24,6 +24,10 @@ pub struct Opened {
 
 impl Opened {
     pub async fn open(profile: &Profile) -> Result<Self> {
+        Self::open_with_sync(profile, true).await
+    }
+
+    pub async fn open_with_sync(profile: &Profile, initial_sync: bool) -> Result<Self> {
         if profile.read::<Value>("logout.json")?.is_some() {
             return Err(Error::new("logout is incomplete; retry storage logout"));
         }
@@ -51,6 +55,9 @@ impl Opened {
                 auto_enable_backups: false,
                 backup_download_strategy: BackupDownloadStrategy::AfterDecryptionFailure,
             })
+            .with_room_key_recipient_strategy(
+                matrix_sdk_crypto::CollectStrategy::IdentityBasedStrategy,
+            )
             .build()
             .await
             .context("cannot open native Matrix SQLite stores")?;
@@ -88,7 +95,9 @@ impl Opened {
             session,
             profile: profile.clone(),
         };
-        opened.sync().await?;
+        if initial_sync {
+            opened.sync().await?;
+        }
         Ok(opened)
     }
 

@@ -14,7 +14,6 @@ vi.mock("../lib/core", async () => {
   const actual = await vi.importActual<typeof import("../lib/core")>("../lib/core");
   return {
     ...actual,
-    getVaultOwnership: vi.fn(),
     getVaultDetails: vi.fn(),
     getMemberActionCapabilities: vi.fn(),
     listMembers: vi.fn(),
@@ -47,7 +46,6 @@ function deferred<T>() {
 beforeEach(() => {
   matrixEvents.removeAllListeners();
   vi.clearAllMocks();
-  vi.mocked(core.getVaultOwnership).mockReturnValue({ status: "owner" });
   vi.mocked(core.getVaultDetails).mockResolvedValue({
     name: "Vault",
     id: "!vault:localhost",
@@ -93,7 +91,6 @@ describe("MembersPanel access state", () => {
 
   it("offers access changes for a Viewer summary and reports Matrix permission failures", async () => {
     vi.mocked(core.listMembers).mockResolvedValue([]);
-    vi.mocked(core.getVaultOwnership).mockReturnValue({ status: "not-owner" });
     vi.mocked(core.shareVault).mockRejectedValue(new Error("M_FORBIDDEN"));
     const user = userEvent.setup();
     render(<MembersPanel vaultId="!vault:localhost" />);

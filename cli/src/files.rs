@@ -6,7 +6,10 @@ use crate::{
     vault,
 };
 use matrix_sdk::{
-    Room, deserialized_responses::TimelineEventKind, room::MessagesOptions, ruma::EventId,
+    Room,
+    deserialized_responses::{TimelineEventKind, VerificationLevel, VerificationState},
+    room::MessagesOptions,
+    ruma::EventId,
 };
 use matrix_sdk_crypto::{AttachmentDecryptor, AttachmentEncryptor, MediaEncryptionInfo};
 use serde::{Deserialize, Serialize};
@@ -117,9 +120,13 @@ pub fn decrypt(bytes: &[u8], info: &Value) -> Result<Vec<u8>> {
     Ok(plaintext)
 }
 
+pub fn is_forbidden_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
 pub fn validate_path(name: &str) -> Result<()> {
     if name.contains('\\')
-        || name.chars().any(char::is_control)
+        || name.chars().any(is_forbidden_char)
         || name
             .split('/')
             .any(|part| part.trim().is_empty() || matches!(part, "." | ".."))
@@ -371,7 +378,19 @@ pub async fn history(room: &Room) -> Result<Vec<Event>> {
                 .context("cannot retry encrypted room history")?;
         }
         for event in page.chunk {
-            let encrypted = matches!(event.kind, TimelineEventKind::Decrypted(_));
+            let (encrypted, mismatched_sender) = match &event.kind {
+                TimelineEventKind::Decrypted(decrypted) => (
+                    true,
+                    matches!(
+                        decrypted.encryption_info.verification_state,
+                        VerificationState::Unverified(VerificationLevel::MismatchedSender)
+                    ),
+                ),
+                _ => (false, false),
+            };
+            if mismatched_sender {
+                continue;
+            }
             events.push(Event {
                 raw: serde_json::from_str(event.raw().json().get())
                     .context("invalid Matrix event JSON")?,
@@ -422,18 +441,8 @@ pub async fn download(opened: &Opened, id: &str, file_id: &str, dest: &Path) -> 
         return Err(Error::new("download destination already exists"));
     }
     let file = find(&vault::room(opened, id, false).await?, file_id).await?;
-    let uri: &matrix_sdk::ruma::MxcUri = file.media()?.into();
-    uri.parts().context("invalid attachment media URI")?;
-    let request = matrix_sdk::media::MediaRequestParameters {
-        source: matrix_sdk::ruma::events::room::MediaSource::Plain(uri.to_owned()),
-        format: matrix_sdk::media::MediaFormat::File,
-    };
-    let encrypted = opened
-        .client
-        .media()
-        .get_media_content(&request, false)
-        .await
-        .context("cannot download encrypted media")?;
+    let encrypted =
+        media::download(&opened.http, &opened.session, file.media()?, MAX_UPLOAD).await?;
     let bytes = decrypt(&encrypted, &file.content["file"])?;
     install_download(dest, &bytes)?;
     Ok(json!({"path":dest,"bytes":bytes.len()}))

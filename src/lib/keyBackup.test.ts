@@ -190,7 +190,7 @@ describe("browser write and logout backup settlement", () => {
 it("recovers a committed upload receipt after tab closure before backup-target persistence", async () => {
   const { savePendingUpload, loadPendingUploads } = await import("./pendingUploads");
   const account = { homeserver: "https://matrix.example.test", userId: "@alice:example.test" };
-  const receipt = { treeId: "!vault", mediaId: "mxc://example.test/accepted", fileId: "$attachment", metadataEventId: "$attachment", listingEventId: "$listing" };
+  const receipt = { treeId: "!vault", mediaId: "mxc://example.test/accepted", fileId: "$attachment", metadataEventId: "$attachment" };
   savePendingUpload(account, receipt);
   sessionStorage.clear();
   const reloaded = fixture();

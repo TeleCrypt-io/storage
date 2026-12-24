@@ -18,7 +18,6 @@ vi.mock("../lib/core", async () => {
     ...actual,
     listVaults: vi.fn(),
     listPendingInvites: vi.fn(),
-    getVaultOwnership: vi.fn(),
     getMyVaultRole: vi.fn(),
     getTreeActionCapabilities: vi.fn(),
     createVault: vi.fn(),
@@ -73,7 +72,6 @@ beforeEach(() => {
   localStorage.clear();
   vi.clearAllMocks();
   vi.mocked(core.listPendingInvites).mockResolvedValue([]);
-  vi.mocked(core.getVaultOwnership).mockReturnValue({ status: "owner" });
   vi.mocked(core.getMyVaultRole).mockReturnValue("owner");
   vi.mocked(core.getTreeActionCapabilities).mockReturnValue(ALL_TREE_ACTIONS);
   vi.mocked(core.listFiles).mockResolvedValue([]);
@@ -88,7 +86,6 @@ describe("FileManager refresh identity", () => {
   it("offers vault actions for any role summary and lets the SDK report Matrix authorization", async () => {
     const storage = fakeStorage("shared");
     vi.mocked(core.listVaults).mockResolvedValue([{ id: "!vault:localhost", name: "Shared" }]);
-    vi.mocked(core.getVaultOwnership).mockReturnValue({ status: "not-owner" });
     vi.mocked(core.getMyVaultRole).mockReturnValue("editor");
     useStorageMock.mockReturnValue({ storage } as never);
 
@@ -194,7 +191,6 @@ describe("FileManager refresh identity", () => {
     vi.useFakeTimers();
     const storage = fakeStorage("shared");
     vi.mocked(core.listVaults).mockResolvedValue([{ id: "!vault:localhost", name: "Shared" }]);
-    vi.mocked(core.getVaultOwnership).mockImplementation(() => { throw new Error("ownership unavailable"); });
     vi.mocked(core.getMyVaultRole).mockImplementation(() => { throw new Error("role unavailable"); });
     useStorageMock.mockReturnValue({ storage } as never);
     render(<FileManager />);
@@ -210,7 +206,6 @@ describe("FileManager refresh identity", () => {
     expect(screen.getByTestId("rename-vault")).toBeInTheDocument();
     expect(screen.getByTestId("delete-vault")).toBeInTheDocument();
     expect(screen.queryByTestId("vault-list-error")).not.toBeInTheDocument();
-    expect(core.getVaultOwnership).not.toHaveBeenCalled();
     expect(core.getMyVaultRole).not.toHaveBeenCalled();
   });
 
@@ -260,11 +255,7 @@ describe("FileManager refresh identity", () => {
   it("refreshes after a confirmed delete even when the SDK no longer reports ownership", async () => {
     const storage = fakeStorage("shared");
     const deletion = deferred<{ id: string; deleted: true }>();
-    let role = "owner";
     let refreshCount = 0;
-    vi.mocked(core.getVaultOwnership).mockImplementation(() =>
-      role === "owner" ? { status: "owner" } : { status: "not-owner" },
-    );
     vi.mocked(core.listVaults).mockImplementation(async () => {
       refreshCount += 1;
       return refreshCount === 1 ? [{ id: "!vault:localhost", name: "Shared" }] : [];
@@ -278,7 +269,6 @@ describe("FileManager refresh identity", () => {
     vi.stubGlobal("confirm", () => true);
     const deleteTask = user.click(screen.getByTestId("delete-vault"));
     await waitFor(() => expect(core.deleteVault).toHaveBeenCalled());
-    role = "viewer";
     deletion.resolve({ id: "!vault:localhost", deleted: true });
     await deleteTask;
 

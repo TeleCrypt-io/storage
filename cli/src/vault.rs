@@ -25,7 +25,7 @@ pub fn create_content(name: &str) -> Result<Value> {
 }
 
 pub fn validate_name(name: &str) -> Result<()> {
-    if name.trim().is_empty() || name.chars().any(char::is_control) {
+    if name.trim().is_empty() || name.chars().any(files::is_forbidden_char) {
         return Err(Error::new(
             "name must be nonempty and contain no control characters",
         ));
@@ -154,6 +154,18 @@ pub async fn delete(opened: &Opened, id: &str) -> Result<Value> {
         ));
     }
     if room.state() == RoomState::Joined {
+        let own_user_id = opened.session.user_id.as_deref();
+        let active_members = room
+            .members(RoomMemberships::ACTIVE)
+            .await
+            .context("cannot inspect vault members before deleting vault")?;
+        for member in active_members {
+            if Some(member.user_id().as_str()) != own_user_id {
+                room.kick_user(member.user_id(), None)
+                    .await
+                    .context("cannot remove shared participant before deleting vault")?;
+            }
+        }
         room.leave().await.context("cannot leave empty vault")?;
     }
     room.forget()

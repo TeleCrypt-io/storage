@@ -1,0 +1,45 @@
+{
+  "validVaultNames": [
+    "My Vault",
+    "Project 2026 — Docs",
+    "a",
+    "Vault (Q4)"
+  ],
+  "invalidVaultNames": [
+    "",
+    "   ",
+    "\t\n",
+    "Bad\u0000Name",
+    "Line\nBreak",
+    "Del\u007fChar",
+    "BiDi\u202eSpoof",
+    "LRI\u2066Isolate",
+    "PDI\u2069End"
+  ],
+  "validPaths": [
+    "report.pdf",
+    "docs/2026/report.pdf",
+    "a/b/c/file with spaces.txt",
+    "folder/sub.dir/archive.tar.gz"
+  ],
+  "invalidPaths": [
+    "",
+    " ",
+    "/",
+    "/leading.txt",
+    "trailing/",
+    "a//b.txt",
+    "a/ /b.txt",
+    ".",
+    "..",
+    "a/./b.txt",
+    "a/../b.txt",
+    "win\\path.txt",
+    "ctrl\u0007.txt",
+    "line\n.txt",
+    "del\u007f.txt",
+    "docs/inv\u202efdp.exe",
+    "docs/\u2066hidden/a.txt",
+    "docs/\u2069end.txt"
+  ]
+}

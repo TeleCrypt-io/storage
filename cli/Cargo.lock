@@ -3672,7 +3672,7 @@ dependencies = [
 
 [[package]]
 name = "telecrypt-io"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64 0.22.1",
  "clap",

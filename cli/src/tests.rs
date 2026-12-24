@@ -1480,3 +1480,59 @@ async fn committed_upload_retains_receipt_until_key_backup_recovers() {
     );
     opened.close().await.unwrap();
 }
+
+#[test]
+fn cross_client_conformance_vectors_match_storage_sdk() {
+    let raw = include_str!("../conformance-vectors.json");
+    let vectors: Value = serde_json::from_str(raw).unwrap();
+    for name in vectors["validVaultNames"].as_array().unwrap() {
+        let s = name.as_str().unwrap();
+        assert!(
+            vault::validate_name(s).is_ok(),
+            "expected valid vault name: {s:?}"
+        );
+    }
+    for name in vectors["invalidVaultNames"].as_array().unwrap() {
+        let s = name.as_str().unwrap();
+        assert!(
+            vault::validate_name(s).is_err(),
+            "expected invalid vault name: {s:?}"
+        );
+    }
+    for path in vectors["validPaths"].as_array().unwrap() {
+        let s = path.as_str().unwrap();
+        assert!(
+            files::validate_path(s).is_ok(),
+            "expected valid path: {s:?}"
+        );
+    }
+    for path in vectors["invalidPaths"].as_array().unwrap() {
+        let s = path.as_str().unwrap();
+        assert!(
+            files::validate_path(s).is_err(),
+            "expected invalid path: {s:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bounded_media_download_rejects_oversized_payloads() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/_matrix/client/v1/media/download/example.test/bigmedia",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 64]))
+        .mount(&server)
+        .await;
+    let client = reqwest::Client::new();
+    let session = session(&server);
+    let err = media::download(&client, &session, "mxc://example.test/bigmedia", 32)
+        .await
+        .unwrap_err();
+    assert_eq!(err.details["code"], "FILE_TOO_LARGE");
+    let ok = media::download(&client, &session, "mxc://example.test/bigmedia", 64)
+        .await
+        .unwrap();
+    assert_eq!(ok.len(), 64);
+}

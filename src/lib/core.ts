@@ -5,7 +5,6 @@
  * adds browser backup settlement and ownership presentation without copying
  * Matrix mutations into the UI.
  */
-import { getMyVaultRole, type TeleCryptIOStorage } from "@telecrypt-io/storage";
 import * as sdk from "@telecrypt-io/storage";
 import { backedUp, forgetDeletedBackup } from "./keyBackup";
 
@@ -26,20 +25,4 @@ export async function deleteVault(...args: Parameters<typeof sdk.deleteVault>) {
   const result = await sdk.deleteVault(...args);
   forgetDeletedBackup(args[0], args[1]);
   return result;
-}
-
-export type VaultOwnership =
-  | { status: "owner" }
-  | { status: "not-owner" }
-  | { status: "unknown"; error: unknown };
-
-export function getVaultOwnership(storage: TeleCryptIOStorage | null, vaultId: string): VaultOwnership {
-  if (!storage) return { status: "unknown", error: new Error("storage is unavailable") };
-  try {
-    const role = getMyVaultRole(storage, vaultId);
-    if (role === null) return { status: "unknown", error: new Error("vault ownership is unavailable") };
-    return role === "owner" ? { status: "owner" } : { status: "not-owner" };
-  } catch (error) {
-    return { status: "unknown", error };
-  }
 }

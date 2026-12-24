@@ -20,7 +20,6 @@ vi.mock("./lib/core", async () => {
     discoverOidcIssuer: vi.fn(),
     listVaults: vi.fn(),
     listPendingInvites: vi.fn(),
-    getVaultOwnership: vi.fn(),
     getMyVaultRole: vi.fn(),
     getTreeActionCapabilities: vi.fn(),
     getMemberActionCapabilities: vi.fn(),
@@ -207,7 +206,6 @@ beforeEach(() => {
   sessionStorage.clear();
   session.clearPendingRevocation();
   vi.clearAllMocks();
-  vi.mocked(core.getVaultOwnership).mockReturnValue({ status: "owner" });
   vi.mocked(core.getMyVaultRole).mockReturnValue("owner");
   vi.mocked(core.getTreeActionCapabilities).mockReturnValue({
     renameTree: true, uploadFile: true, renameFile: true,
@@ -755,7 +753,6 @@ describe("vaults", () => {
   });
 
   it("keeps vault actions available to custom role summaries", async () => {
-    vi.mocked(core.getVaultOwnership).mockReturnValue({ status: "not-owner" });
     vi.mocked(core.getMyVaultRole).mockReturnValue("viewer");
     await loginAndReachVaults([{ id: "!shared:localhost", name: "Shared" }]);
 
@@ -765,7 +762,6 @@ describe("vaults", () => {
   });
 
   it("offers access mutations to custom role summaries and reports Matrix denial", async () => {
-    vi.mocked(core.getVaultOwnership).mockReturnValue({ status: "not-owner" });
     vi.mocked(core.shareVault).mockRejectedValue(new Error("M_FORBIDDEN"));
     const user = await openVault("Shared", {
       members: [{ userId: "@bob:localhost:8008", role: "viewer", membership: "join" }],
@@ -788,7 +784,6 @@ describe("vaults", () => {
   });
 
   it("invokes access operations when role summaries do not report Owner", async () => {
-    vi.mocked(core.getVaultOwnership).mockReturnValue({ status: "not-owner" });
     vi.mocked(core.shareVault).mockResolvedValue({
       vaultId: "!vault:localhost",
       userId: "@carol:localhost:8008",

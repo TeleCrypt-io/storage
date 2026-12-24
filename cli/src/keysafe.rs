@@ -235,6 +235,7 @@ pub async fn restore_with_key(opened: &Opened, key: &str) -> Result<Value> {
         .recover(key)
         .await
         .context("cannot unlock Secret Storage or restore signing/backup secrets")?;
+    opened.sync().await?;
     opened.settle().await?;
     if !opened.client.encryption().backups().are_enabled().await {
         return Err(Error::new("room-key backup was not restored"));

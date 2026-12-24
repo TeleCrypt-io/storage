@@ -197,7 +197,7 @@ async fn run(cli: Cli, profile: &Profile) -> Result<Value> {
                 },
         } => {
             let session = oidc::login(profile, homeserver, server_name, no_browser).await?;
-            let opened = Opened::open(profile).await?;
+            let opened = Opened::open_with_sync(profile, false).await?;
             let status = keysafe::status(&opened).await;
             opened.close().await?;
             Ok(
@@ -220,7 +220,13 @@ async fn run(cli: Cli, profile: &Profile) -> Result<Value> {
                 },
         } => Ok(json!({"uploads":files::receipts(profile)?})),
         Command::Storage { command } => {
-            let opened = Opened::open(profile).await?;
+            let initial_sync = !matches!(
+                command,
+                Storage::KeySafe {
+                    command: KeySafe::Restore { .. }
+                }
+            );
+            let opened = Opened::open_with_sync(profile, initial_sync).await?;
             let result = async {
                 match command {
                     Storage::Whoami => Ok(json!({"userId":opened.session.user_id,"deviceId":opened.session.device_id,"homeserver":opened.session.homeserver,"keySafe":keysafe::status(&opened).await?})),

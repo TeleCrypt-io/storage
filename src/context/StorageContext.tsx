@@ -42,7 +42,7 @@ export interface ConnectLogEntry {
   message: string;
 }
 
-/** First-time WASM + IndexedDB init on GitHub Pages can take 30–60s. */
+/** First-time WASM + IndexedDB init on static object hosting can take 30–60s. */
 const UI_INIT_TIMEOUT_MS = 90_000;
 const UI_SYNC_TIMEOUT_MS = 45_000;
 /** Hard ceiling for the whole connect() call — never leave users on infinite Connecting. */

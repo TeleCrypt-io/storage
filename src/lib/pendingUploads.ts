@@ -5,7 +5,6 @@ export interface PendingUpload {
   mediaId: string;
   fileId?: string;
   metadataEventId?: string;
-  listingEventId?: string;
 }
 
 type Account = Pick<Session, "homeserver" | "userId">;

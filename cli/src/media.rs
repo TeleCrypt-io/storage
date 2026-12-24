@@ -63,3 +63,52 @@ pub async fn delete(client: &Client, session: &Session, media: &str) -> Result<(
         ))),
     }
 }
+
+pub async fn download(
+    client: &Client,
+    session: &Session,
+    mxc_uri: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>> {
+    let uri: &matrix_sdk::ruma::MxcUri = mxc_uri.into();
+    let (server, id) = uri.parts().context("invalid attachment media URI")?;
+    let path = format!("/_matrix/client/v1/media/download/{server}/{id}");
+    let url = oidc::endpoint(&session.homeserver)?
+        .join(&path)
+        .context("invalid media download URL")?;
+    let mut response = client
+        .get(url)
+        .bearer_auth(&session.access_token)
+        .send()
+        .await
+        .context("cannot download encrypted media")?;
+    if !response.status().is_success() {
+        return Err(Error::new(format!(
+            "cannot download encrypted media (HTTP {})",
+            response.status().as_u16()
+        )));
+    }
+    if let Some(len) = response.content_length()
+        && len > max_bytes
+    {
+        return Err(Error::code(
+            "downloaded media exceeds the 128 MiB limit",
+            "FILE_TOO_LARGE",
+        ));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("cannot read encrypted media response")?
+    {
+        if (bytes.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+            return Err(Error::code(
+                "downloaded media exceeds the 128 MiB limit",
+                "FILE_TOO_LARGE",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
