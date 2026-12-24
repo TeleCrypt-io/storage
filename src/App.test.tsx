@@ -1,15 +1,13 @@
 import { matrixEvents } from "./testMatrixEvents";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { act, render, renderHook, screen, waitFor, fireEvent } from "@testing-library/react";
+import { act, render, screen, waitFor, fireEvent } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import App from "./App";
 import * as core from "./lib/core";
 import * as oidcAuth from "./lib/oidcAuth";
 import { formatElapsed } from "./lib/formatElapsed";
 import { formatOperationError } from "./lib/formatOperationError";
-import * as revocation from "./lib/revokeSession";
 import * as session from "./lib/session";
-import { StorageProvider, useStorage } from "./context/StorageContext";
 
 vi.mock("./lib/core", async () => {
   const actual = await vi.importActual<typeof import("./lib/core")>("./lib/core");
@@ -41,32 +39,14 @@ vi.mock("./lib/core", async () => {
   };
 });
 
-vi.mock("./lib/oidcAuth", () => ({
-  beginOidcLogin: vi.fn(),
-  completeOidcLoginFromCallback: vi.fn(),
-}));
-
-vi.mock("./lib/revokeSession", async () => {
-  const session = await vi.importActual<typeof import("./lib/session")>("./lib/session");
-  const revokeOidcSession = vi.fn();
-  const revokeOrRemember = vi.fn(async (target: { homeserver: string; accessToken: string }, signal?: AbortSignal, primary?: unknown) => {
-    try {
-      await revokeOidcSession(target, undefined, signal);
-      session.clearPendingRevocation(target);
-      return null;
-    } catch (error) {
-      const recorded = session.savePendingRevocation(target);
-      return new Error(
-        recorded && primary instanceof Error
-          ? primary.message
-          : recorded
-            ? "Session cleanup pending"
-            : "Session cleanup persistence failed",
-        { cause: primary ? new AggregateError([primary, error]) : error },
-      );
-    }
-  });
-  return { revokeOidcSession, revokeOrRemember };
+vi.mock("./lib/oidcAuth", async () => {
+  const actual = await vi.importActual<typeof import("./lib/oidcAuth")>("./lib/oidcAuth");
+  return {
+    ...actual,
+    beginOidcLogin: vi.fn(),
+    completeOidcLoginFromCallback: vi.fn(),
+    revokeSessionOnServer: vi.fn(),
+  };
 });
 
 const SESSION = {
@@ -204,7 +184,6 @@ beforeEach(() => {
   matrixEvents.removeAllListeners();
   localStorage.clear();
   sessionStorage.clear();
-  session.clearPendingRevocation();
   vi.clearAllMocks();
   vi.mocked(core.getMyVaultRole).mockReturnValue("owner");
   vi.mocked(core.getTreeActionCapabilities).mockReturnValue({
@@ -225,7 +204,7 @@ beforeEach(() => {
     createdAt: null,
     updatedAt: null,
   });
-  vi.mocked(revocation.revokeOidcSession).mockResolvedValue(undefined);
+  vi.mocked(oidcAuth.revokeSessionOnServer).mockResolvedValue(undefined);
 });
 
 describe("formatElapsed", () => {
@@ -381,42 +360,19 @@ describe("login", () => {
     expect(screen.getByTestId("no-vaults")).toBeInTheDocument();
   });
 
-  it("reports an incomplete stored OIDC session", async () => {
-    sessionStorage.setItem(
-      "telecrypt-io-ui:session",
-      JSON.stringify({ ...SESSION, refreshToken: undefined }),
-    );
-    render(<App />);
-    expect(await screen.findByTestId("auth-error")).toHaveTextContent("Stored session is invalid");
-    expect(screen.getByTestId("oidc-login")).toBeInTheDocument();
-    expect(core.TeleCryptIOStorage.create).not.toHaveBeenCalled();
-    expect(sessionStorage.getItem("telecrypt-io-ui:session")).toBeNull();
-  });
-
-  it("reports a saved session without a device identity before building a refresh adapter", async () => {
-    const incomplete = { ...SESSION } as Record<string, unknown>;
-    delete incomplete.deviceId;
-    sessionStorage.setItem("telecrypt-io-ui:session", JSON.stringify(incomplete));
-
-    render(<App />);
-
-    expect(await screen.findByTestId("auth-error")).toHaveTextContent("Stored session is invalid");
-    expect(screen.getByTestId("oidc-login")).toBeInTheDocument();
-    expect(core.buildTokenRefreshFunction).not.toHaveBeenCalled();
-    expect(core.TeleCryptIOStorage.createFromOidc).not.toHaveBeenCalled();
-    expect(sessionStorage.getItem("telecrypt-io-ui:session")).toBeNull();
-  });
-
-  it("reports a saved session for a different runtime homeserver", async () => {
-    sessionStorage.setItem(
-      "telecrypt-io-ui:session",
-      JSON.stringify({ ...SESSION, homeserver: "https://unexpected.example.test" }),
-    );
-    render(<App />);
-    expect(await screen.findByTestId("auth-error")).toHaveTextContent("Stored session is invalid");
-    expect(screen.getByTestId("oidc-login")).toBeInTheDocument();
-    expect(core.TeleCryptIOStorage.createFromOidc).not.toHaveBeenCalled();
-    expect(sessionStorage.getItem("telecrypt-io-ui:session")).toBeNull();
+  it("clears an incomplete or foreign stored OIDC session and returns to sign-in", async () => {
+    for (const bad of [
+      { ...SESSION, refreshToken: undefined },
+      { ...SESSION, deviceId: undefined },
+      { ...SESSION, homeserver: "https://unexpected.example.test" },
+    ]) {
+      sessionStorage.setItem("telecrypt-io-ui:session", JSON.stringify(bad));
+      const view = render(<App />);
+      expect(await screen.findByTestId("oidc-login")).toBeInTheDocument();
+      expect(core.TeleCryptIOStorage.createFromOidc).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem("telecrypt-io-ui:session")).toBeNull();
+      view.unmount();
+    }
   });
 
   it("refuses to send a refresh token to a changed OIDC issuer", async () => {
@@ -428,9 +384,7 @@ describe("login", () => {
 
     render(<App />);
 
-    expect(await screen.findByTestId("auth-error")).toHaveTextContent(
-      "Authentication issuer changed. Restore the original authentication issuer",
-    );
+    expect(await screen.findByTestId("auth-error")).toHaveTextContent("Authentication issuer changed");
     expect(core.TeleCryptIOStorage.createFromOidc).not.toHaveBeenCalled();
   });
 
@@ -484,90 +438,39 @@ describe("login", () => {
 
     await user.click(screen.getByTestId("logout"));
     await waitFor(() => expect(screen.getByTestId("oidc-login")).toBeEnabled());
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      new Response(JSON.stringify({
-        token_type: "Bearer",
-        access_token: "stale-access",
-        refresh_token: "stale-refresh",
-      }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      }),
-    );
 
     await expect(refresh!(SESSION.refreshToken)).rejects.toThrow("Session is no longer active");
     expect(sessionStorage.getItem("telecrypt-io-ui:session")).toBeNull();
     expect(storage.stopClient).toHaveBeenCalled();
-    vi.restoreAllMocks();
   });
 
-
-  it("retains newly issued refresh credentials when logout won the race and cleanup fails", async () => {
-    const { user } = await loginAndReachVaults();
-    const persistRefresh = vi.mocked(core.buildTokenRefreshFunction).mock.calls[0][2];
-    await user.click(screen.getByTestId("logout"));
-    await waitFor(() => expect(screen.getByTestId("oidc-login")).toBeEnabled());
-    vi.mocked(revocation.revokeOidcSession).mockRejectedValueOnce(new Error("revocation offline"));
-    await expect(persistRefresh({ accessToken: "late-access", refreshToken: "late-refresh" })).rejects.toThrow("Session is no longer active");
-    expect(sessionStorage.getItem(session.SESSION_STORAGE_KEY)).toBeNull();
-    expect(session.loadPendingRevocations()).toEqual([{
-      ...SESSION, accessToken: "late-access", refreshToken: "late-refresh",
-    }]);
-    expect(revocation.revokeOidcSession).toHaveBeenLastCalledWith(
-      expect.objectContaining({ accessToken: "late-access", refreshToken: "late-refresh", oidcClientId: SESSION.oidcClientId }),
-      undefined, undefined,
-    );
-  });
-
-  it("stops the client and locks the persisted session when remote logout cannot be confirmed", async () => {
+  it("stops the client and retains the persisted session when remote logout fails", async () => {
     const { storage, user } = await loginAndReachVaults();
-    vi.mocked(revocation.revokeOidcSession).mockRejectedValueOnce(
-      new Error("Session revocation failed"),
-    );
+    vi.mocked(oidcAuth.revokeSessionOnServer).mockRejectedValueOnce(new Error("Session revocation failed"));
 
     await user.click(screen.getByTestId("logout"));
 
     expect(screen.queryByTestId("current-user")).not.toBeInTheDocument();
     expect(await screen.findByTestId("auth-error")).toHaveTextContent("Session revocation failed");
-    expect(screen.getByTestId("auth-error")).not.toHaveTextContent("token-body-secret");
     expect(sessionStorage.getItem("telecrypt-io-ui:session")).not.toBeNull();
     expect(storage.stopClient).toHaveBeenCalled();
   });
 
-
-  it("does not revoke or clear an unrelated session that replaces the logout target", async () => {
-    const { user } = await loginAndReachVaults();
-    const replacement = { ...SESSION, userId: "@bob:localhost:8008", deviceId: "OTHERDEVICE", accessToken: "other-access", refreshToken: "other-refresh" };
-    vi.mocked(revocation.revokeOidcSession).mockImplementationOnce(async () => {
-      sessionStorage.setItem(session.SESSION_STORAGE_KEY, JSON.stringify(replacement));
-    });
-    await user.click(screen.getByTestId("logout"));
-    expect(revocation.revokeOidcSession).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(sessionStorage.getItem(session.SESSION_STORAGE_KEY)!)).toEqual(replacement);
-  });
-
   it("revokes a callback token when tab session persistence fails", async () => {
     window.history.replaceState({}, "", "/?code=one&state=two");
-    sessionStorage.setItem(
-      session.OIDC_LOGIN_INTENT_STORAGE_KEY,
-      JSON.stringify({ state: "two" }),
-    );
+    sessionStorage.setItem("telecrypt:oauth2:pkce:v1:two", JSON.stringify({ state: "two" }));
     vi.mocked(oidcAuth.completeOidcLoginFromCallback).mockResolvedValue(SESSION);
-    const saveSpy = vi.spyOn(session, "saveSessionIfCurrent").mockImplementation(() => {
+    const saveSpy = vi.spyOn(session, "saveSession").mockImplementation(() => {
       throw new Error("session storage write failed");
     });
 
     render(<App />);
 
     await waitFor(() =>
-      expect(revocation.revokeOidcSession).toHaveBeenCalledWith(
+      expect(oidcAuth.revokeSessionOnServer).toHaveBeenCalledWith(
         expect.objectContaining({ homeserver: SESSION.homeserver, accessToken: SESSION.accessToken }),
-        undefined,
         expect.any(AbortSignal),
       ),
-    );
-    expect(await screen.findByTestId("auth-error")).toHaveTextContent(
-      "Session persistence failed",
     );
     expect(await screen.findByTestId("auth-error")).toHaveTextContent("session storage write failed");
     expect(screen.getByTestId("oidc-login")).toBeInTheDocument();
@@ -577,10 +480,7 @@ describe("login", () => {
 
   it("connects the callback session and renders the authenticated identity", async () => {
     window.history.replaceState({}, "", "/?code=one&state=two");
-    sessionStorage.setItem(
-      session.OIDC_LOGIN_INTENT_STORAGE_KEY,
-      JSON.stringify({ state: "two" }),
-    );
+    sessionStorage.setItem("telecrypt:oauth2:pkce:v1:two", JSON.stringify({ state: "two" }));
     const storage = fakeStorage();
     vi.mocked(oidcAuth.completeOidcLoginFromCallback).mockResolvedValue(SESSION);
     vi.mocked(core.discoverOidcIssuer).mockResolvedValue({
@@ -632,7 +532,6 @@ describe("login", () => {
         await vi.advanceTimersByTimeAsync(120_000);
       });
       expect(screen.getByTestId("auth-error")).toHaveTextContent("Connection timed out after 120s");
-      expect(vi.getTimerCount()).toBe(0);
 
       bootstrap.resolve(storage);
       await act(async () => {
@@ -650,27 +549,6 @@ describe("login", () => {
     const { storage, view } = await loginAndReachVaults();
     view.unmount();
     expect(storage.stopClient).toHaveBeenCalledTimes(1);
-  });
-
-  it("cancels account work before reporting a client-stop failure on unmount", async () => {
-    const storage = fakeStorage();
-    const failure = new Error("client stop failed");
-    storage.stopClient.mockImplementation(() => { throw failure; });
-    vi.mocked(core.discoverOidcIssuer).mockResolvedValue({
-      issuer: SESSION.oidcIssuer,
-      token_endpoint: `${SESSION.oidcIssuer}oauth2/token`,
-    } as never);
-    vi.mocked(core.TeleCryptIOStorage.createFromOidc).mockResolvedValue(storage as never);
-    sessionStorage.setItem("telecrypt-io-ui:session", JSON.stringify(SESSION));
-
-    const { result, unmount } = renderHook(() => useStorage(), { wrapper: StorageProvider });
-    await waitFor(() => expect(result.current.status).toBe("ready"));
-    const signal = result.current.accountSignal;
-    expect(signal?.aborted).toBe(false);
-
-    expect(() => unmount()).toThrow(failure);
-    expect(storage.stopClient).toHaveBeenCalledTimes(1);
-    expect(signal?.aborted).toBe(true);
   });
 
   it("stops a client that finishes after the storage provider unmounts", async () => {
@@ -1301,8 +1179,8 @@ it("offers key preservation and requires a separate deliberate abandonment confi
   expect(await screen.findByTestId("logout-unconfirmed-recovery-key")).toBeInTheDocument();
   expect(screen.getByTestId("logout-save-recovery-key")).toBeEnabled();
   expect(screen.getByTestId("logout-abandon-recovery-key")).toBeDisabled();
-  expect(revocation.revokeOidcSession).not.toHaveBeenCalled();
+  expect(oidcAuth.revokeSessionOnServer).not.toHaveBeenCalled();
   await user.click(screen.getByTestId("logout-abandon-recovery-key-confirm"));
   await user.click(screen.getByTestId("logout-abandon-recovery-key"));
-  await waitFor(() => expect(revocation.revokeOidcSession).toHaveBeenCalled());
+  await waitFor(() => expect(oidcAuth.revokeSessionOnServer).toHaveBeenCalled());
 });

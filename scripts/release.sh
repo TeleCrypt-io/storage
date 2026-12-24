@@ -9,7 +9,8 @@ test "$(git rev-parse "$tag^{commit}")" = "$(git rev-parse HEAD)"
 case "$tag" in
   storage-web-v*) version="${tag#storage-web-v}"; package=.; asset="storage-web-$version.tar.gz";;
   storage-cli-v*) version="${tag#storage-cli-v}"; package=cli; asset="$tag-linux-x86_64.tar.gz";;
-  *) echo 'Expected storage-web-vX.Y.Z or storage-cli-vX.Y.Z' >&2; exit 2;;
+  storage-sdk-v*) version="${tag#storage-sdk-v}"; package=sdk; asset="telecrypt-io-storage-$version.tgz";;
+  *) echo 'Expected storage-web-vX.Y.Z, storage-cli-vX.Y.Z, or storage-sdk-vX.Y.Z' >&2; exit 2;;
 esac
 [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
 directory="$(pwd)/release/$tag"
@@ -41,6 +42,20 @@ if [[ "$package" == cli ]]; then
     --owner=0 --group=0 --numeric-owner -czf "$directory/$asset" -C "$directory/package" .
   rm -r "$directory/package"
   (cd "$directory" && sha256sum "$asset" > "$asset.sha256")
+elif [[ "$package" == sdk ]]; then
+  test "$(node --version)" = "v$(cat .node-version)"
+  test "$version" = "$(node -p 'require("./sdk/package.json").version')"
+  test "$version" = "$(node -p 'require("./package-lock.json").packages.sdk.version')"
+  test "$(npm --version)" = "$(node -p 'require("./package.json").packageManager.replace(/^npm@/u, "")')"
+  npm ci --ignore-scripts --no-fund --no-audit
+  rm -rf -- sdk/dist
+  npm run build:sdk
+  npm run lint:sdk
+  npm run test:sdk
+  mkdir -p "$directory"
+  packed="$(npm pack --workspace sdk --pack-destination "$directory" --ignore-scripts | tail -n 1)"
+  test "$packed" = "$asset"
+  test -f "$directory/$asset"
 else
   test "$(node --version)" = "v$(cat .node-version)"
   (
@@ -48,6 +63,9 @@ else
     test "$version" = "$(node -p 'require("./package-lock.json").packages[""].version')"
     test "$(npm --version)" = "$(node -p 'require("./package.json").packageManager.replace(/^npm@/u, "")')"
     npm ci --ignore-scripts --no-fund --no-audit
+    npm run build:sdk
+    npm run lint:sdk
+    npm run test:sdk
     npm run lint
     npm test
     rm -rf -- dist

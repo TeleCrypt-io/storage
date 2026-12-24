@@ -1,7 +1,7 @@
 # TeleCrypt Storage
 
 The TeleCrypt encrypted-storage web application. The browser client uses the public
-[`@telecrypt-io/storage`](https://github.com/TeleCrypt-io/storage-sdk) SDK; the companion command-line
+[`@telecrypt-io/storage`](./sdk/) workspace SDK; the companion command-line
 client and its user guide live in [`cli/`](./cli/).
 
 See [`LICENSE`](./LICENSE) for licensing.
@@ -21,17 +21,18 @@ Logout settles exact backups and protects newly generated, unconfirmed Recovery 
 first offers saving and confirmation; deliberate abandonment requires a separate checkbox explaining
 that it permanently locks access to the created Safe. Incomplete upload receipts must be cleaned up
 before logout. Receipts and exact backup targets survive reload and tab closure in localStorage.
-Tokens remain tab-scoped; the local cleanup obligation contains only homeserver/user/device identity.
-That obligation is recorded before revocation, retained through failed or blocked IndexedDB deletion,
-and resumed at startup without clearing a newer session. Replacement login settles the old client
-before revocation and local cleanup.
+Tokens remain tab-scoped in sessionStorage; logout stops the Matrix client, revokes tokens at the
+issuer, clears session state, and wipes the local IndexedDB encryption database. If revocation
+fails, the session is retained so the user can retry. Replacement login settles and clears the old
+session before establishing the new one.
 
 Storage Web reserves one browser tab per origin before importing the application or
 opening its encryption database. Close the other tab and reload if Storage is already open.
 Browsers without Web Locks show an unsupported-browser notice before initialization.
 
 The `Release Storage clients` workflow validates and publishes annotated Web and CLI tags
-to GitHub Releases using the shared release scripts. It does not deploy the Web application.
+to GitHub Releases using the shared release scripts, and publishes `storage-sdk-v*` tags to npm
+and GitHub Releases via manual `workflow_dispatch`. It does not deploy the Web application.
 
 The `Deploy Storage Web` workflow publishes Storage to UpCloud Object Storage.
 Pushes to `stage` build and publish that exact commit. Manual dispatches run from `main`; Stage

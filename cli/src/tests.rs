@@ -468,12 +468,13 @@ async fn registration_forms_email_and_credentials_before_network() {
     // Bind whoami's device ID to the requested OAuth scope, just as MAS does.
     let captured_device = Arc::new(std::sync::Mutex::new(String::new()));
     let capture = captured_device.clone();
+    let server_uri = server.uri();
     Mock::given(method("POST")).and(path("/device")).respond_with(move |r: &wiremock::Request| {
         let body = String::from_utf8_lossy(&r.body);
         let fields: std::collections::HashMap<_,_> = url::form_urlencoded::parse(body.as_bytes()).into_owned().collect();
         let scope = fields.get("scope").unwrap();
         *capture.lock().unwrap() = scope.split("urn:matrix:client:device:").nth(1).unwrap().split_whitespace().next().unwrap().into();
-        ResponseTemplate::new(200).set_body_json(json!({"device_code":"private-device","user_code":"ABCD-EFGH","verification_uri":format!("http://{}/link",r.url.host_str().unwrap()),"expires_in":300}))
+        ResponseTemplate::new(200).set_body_json(json!({"device_code":"private-device","user_code":"ABCD-EFGH","verification_uri":format!("{server_uri}/link"),"expires_in":300}))
     }).with_priority(1).mount(&server).await;
     let capture = captured_device.clone();
     Mock::given(method("GET"))
@@ -585,7 +586,40 @@ fn upstream_attachment_roundtrip_hash_and_metadata_replacements() {
         encrypted: false,
         raw: json!({"event_id":"$encrypted","type":"m.room.encrypted","content":{"ciphertext":"unreadable"}}),
     };
-    assert!(files::fold_events(&[unknown]).is_err());
+    let bad_path = Event {
+        encrypted: true,
+        raw: json!({"event_id":"$bad","sender":"@alice:example.test","type":"m.room.message","content":{"msgtype":"m.file","body":"../escape.txt","io.telecrypt.path":"../escape.txt","file":{"url":"mxc://example.test/media"}}}),
+    };
+    // Listing skips individual undecryptable/malformed events instead of DoSing valid files,
+    // while vault emptiness check fails closed on undecryptable events.
+    assert!(
+        files::fold_events(std::slice::from_ref(&unknown))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(files::contains_active_files(std::slice::from_ref(&unknown)).is_err());
+    let mixed = files::fold_events(&[unknown, bad_path, original.clone()]).unwrap();
+    assert_eq!(mixed.len(), 1);
+    assert_eq!(mixed[0].name, "docs/2026/report.pdf");
+    // m.replace must preserve original info (size/mimetype) and file list sorts by path.
+    let mut tamper_edit = files::replacement(&entry, "a/first.pdf").unwrap();
+    tamper_edit["m.new_content"]["info"] = json!({"mimetype":"text/evil","size":999999});
+    let edit_tampered = Event {
+        encrypted: true,
+        raw: json!({"event_id":"$tamper","sender":"@alice:example.test","type":"m.room.message","content":tamper_edit}),
+    };
+    let mut second_orig = original.clone();
+    second_orig.raw["event_id"] = json!("$000_early_id");
+    second_orig.raw["content"]["io.telecrypt.path"] = json!("z/last.pdf");
+    second_orig.raw["content"]["body"] = json!("z/last.pdf");
+    second_orig.raw["content"]["filename"] = json!("z/last.pdf");
+    let sorted = files::fold_events(&[second_orig, original.clone(), edit_tampered]).unwrap();
+    assert_eq!(
+        sorted.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+        ["a/first.pdf", "z/last.pdf"]
+    );
+    assert_eq!(sorted[0].content["info"]["size"], 19);
+    assert_eq!(sorted[0].content["info"]["mimetype"], "application/pdf");
     let content = vault::create_content("vault").unwrap();
     assert_eq!(
         content["initial_state"][0]["content"]["algorithm"],
@@ -1037,9 +1071,156 @@ async fn native_key_safe_setup_resume_confirm_and_restore() {
         })
         .mount(&server)
         .await;
+    // Stateful key store mock for /keys/upload, /keys/device_signing/upload,
+    // /keys/signatures/upload, and /keys/query so matrix-sdk-crypto verifies
+    // real Ed25519 cross-signing signatures on both the initial and restored devices.
+    let key_store = Arc::new(std::sync::Mutex::new(json!({
+        "device_keys": {},
+        "master_keys": {},
+        "self_signing_keys": {},
+        "user_signing_keys": {}
+    })));
+    let ks_upload = key_store.clone();
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/keys/upload"))
+        .respond_with(move |r: &wiremock::Request| {
+            if let Ok(body) = serde_json::from_slice::<Value>(&r.body)
+                && let Some(dk) = body.get("device_keys").filter(|v| v.is_object())
+                && let (Some(uid), Some(did)) = (dk["user_id"].as_str(), dk["device_id"].as_str())
+            {
+                let mut store = ks_upload.lock().unwrap();
+                let existing_sigs = store["device_keys"][uid][did].get("signatures").cloned();
+                let mut next = dk.clone();
+                if let (Some(old_sigs), Some(new_sigs)) = (
+                    existing_sigs.as_ref().and_then(Value::as_object),
+                    next.get_mut("signatures").and_then(Value::as_object_mut),
+                ) {
+                    for (signer, sig_map) in old_sigs {
+                        if let Some(sm) = sig_map.as_object() {
+                            let entry = new_sigs
+                                .entry(signer.clone())
+                                .or_insert_with(|| json!({}))
+                                .as_object_mut()
+                                .unwrap();
+                            for (k, v) in sm {
+                                entry.entry(k.clone()).or_insert_with(|| v.clone());
+                            }
+                        }
+                    }
+                }
+                store["device_keys"][uid][did] = next;
+            }
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"one_time_key_counts":{"signed_curve25519":50}}))
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    // Seed the initial device's already-uploaded device_keys from earlier in sdk_fixture().
+    for req in server.received_requests().await.unwrap() {
+        if req.url.path().ends_with("/keys/upload")
+            && let Ok(body) = serde_json::from_slice::<Value>(&req.body)
+            && let Some(dk) = body.get("device_keys").filter(|v| v.is_object())
+            && let (Some(uid), Some(did)) = (dk["user_id"].as_str(), dk["device_id"].as_str())
+        {
+            key_store.lock().unwrap()["device_keys"][uid][did] = dk.clone();
+        }
+    }
+    let ks_sigs = key_store.clone();
     Mock::given(method("POST"))
         .and(path("/_matrix/client/v3/keys/signatures/upload"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"failures":{}})))
+        .respond_with(move |r: &wiremock::Request| {
+            if let Ok(body) = serde_json::from_slice::<Value>(&r.body)
+                && let Some(users) = body.as_object()
+            {
+                let mut store = ks_sigs.lock().unwrap();
+                for (uid, items) in users {
+                    if let Some(items) = items.as_object() {
+                        for (item_id, signed_obj) in items {
+                            if signed_obj.get("device_id").is_some() {
+                                if store["device_keys"][uid][item_id].is_null() {
+                                    store["device_keys"][uid][item_id] = signed_obj.clone();
+                                } else if let (Some(sigs), Some(target_obj)) = (
+                                    signed_obj.get("signatures").and_then(Value::as_object),
+                                    store["device_keys"][uid][item_id].as_object_mut(),
+                                ) {
+                                    let dest_sigs = target_obj
+                                        .entry("signatures")
+                                        .or_insert_with(|| json!({}))
+                                        .as_object_mut()
+                                        .unwrap();
+                                    for (signer, sig_map) in sigs {
+                                        if let Some(sm) = sig_map.as_object() {
+                                            let entry = dest_sigs
+                                                .entry(signer.clone())
+                                                .or_insert_with(|| json!({}))
+                                                .as_object_mut()
+                                                .unwrap();
+                                            for (k, v) in sm {
+                                                entry.insert(k.clone(), v.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            if let Some(sigs) =
+                                signed_obj.get("signatures").and_then(Value::as_object)
+                            {
+                                let key_key = format!("ed25519:{item_id}");
+                                for section in
+                                    ["master_keys", "self_signing_keys", "user_signing_keys"]
+                                {
+                                    let matches_key = store[section][uid]["keys"]
+                                        .as_object()
+                                        .is_some_and(|keys| keys.contains_key(&key_key));
+                                    if !matches_key {
+                                        continue;
+                                    }
+                                    if let Some(target_obj) = store[section][uid].as_object_mut() {
+                                        let dest_sigs = target_obj
+                                            .entry("signatures")
+                                            .or_insert_with(|| json!({}))
+                                            .as_object_mut()
+                                            .unwrap();
+                                        for (signer, sig_map) in sigs {
+                                            if let Some(sm) = sig_map.as_object() {
+                                                let entry = dest_sigs
+                                                    .entry(signer.clone())
+                                                    .or_insert_with(|| json!({}))
+                                                    .as_object_mut()
+                                                    .unwrap();
+                                                for (k, v) in sm {
+                                                    entry.insert(k.clone(), v.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ResponseTemplate::new(200).set_body_json(json!({"failures":{}}))
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let ks_query = key_store.clone();
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/keys/query"))
+        .respond_with(move |_: &wiremock::Request| {
+            let store = ks_query.lock().unwrap();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "device_keys": store["device_keys"],
+                "master_keys": store["master_keys"],
+                "self_signing_keys": store["self_signing_keys"],
+                "user_signing_keys": store["user_signing_keys"],
+                "failures": {}
+            }))
+        })
+        .with_priority(1)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -1057,9 +1238,26 @@ async fn native_key_safe_setup_resume_confirm_and_restore() {
     assert_eq!(fs::read_to_string(&first).unwrap().trim(), pending.key);
     assert!(!pending.key_id.is_empty());
     assert!(session::logout_guard(&opened.profile, false).is_err());
+    let ks_signing = key_store.clone();
     Mock::given(method("POST"))
         .and(path("/_matrix/client/v3/keys/device_signing/upload"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .respond_with(move |r: &wiremock::Request| {
+            if let Ok(body) = serde_json::from_slice::<Value>(&r.body) {
+                let mut store = ks_signing.lock().unwrap();
+                if body["master_key"].is_object() {
+                    store["master_keys"]["@alice:example.test"] = body["master_key"].clone();
+                }
+                if body["self_signing_key"].is_object() {
+                    store["self_signing_keys"]["@alice:example.test"] =
+                        body["self_signing_key"].clone();
+                }
+                if body["user_signing_key"].is_object() {
+                    store["user_signing_keys"]["@alice:example.test"] =
+                        body["user_signing_key"].clone();
+                }
+            }
+            ResponseTemplate::new(200).set_body_json(json!({}))
+        })
         .with_priority(1)
         .mount(&server)
         .await;
@@ -1068,7 +1266,14 @@ async fn native_key_safe_setup_resume_confirm_and_restore() {
     assert_eq!(setup["state"], "confirmation-required");
     assert_eq!(fs::read(&first).unwrap(), fs::read(&second).unwrap());
     assert!(!setup.to_string().contains(&pending.key));
-    assert!(keysafe::setup(&opened, Some(&second)).await.is_err());
+    // Retrying setup with the same pending Recovery Key output file succeeds cleanly,
+    // while pointing --output at an unrelated existing file is rejected without overwriting.
+    let retried = keysafe::setup(&opened, Some(&second)).await.unwrap();
+    assert_eq!(retried["state"], "confirmation-required");
+    let unrelated = tmp.path().join("unrelated-file");
+    crate::profile::new_private_file(&unrelated, b"other-secret\n").unwrap();
+    assert!(keysafe::setup(&opened, Some(&unrelated)).await.is_err());
+    assert_eq!(fs::read_to_string(&unrelated).unwrap(), "other-secret\n");
     let confirmed = keysafe::confirm(&opened).await.unwrap();
     assert_eq!(confirmed["state"], "ready");
     assert!(keysafe::local(&opened.profile).unwrap().pending.is_none());
@@ -1100,8 +1305,18 @@ async fn native_key_safe_setup_resume_confirm_and_restore() {
         .respond_with(ResponseTemplate::new(200).set_body_json(backup_info))
         .mount(&server)
         .await;
-    Mock::given(method("POST")).and(path("/_matrix/client/v3/keys/query"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"device_keys":{},"master_keys":{"@alice:example.test":signing["master_key"]},"self_signing_keys":{"@alice:example.test":signing["self_signing_key"]},"user_signing_keys":{"@alice:example.test":signing["user_signing_key"]},"failures":{}}))).with_priority(1).mount(&server).await;
+    {
+        let mut store = key_store.lock().unwrap();
+        if signing["master_key"].is_object() {
+            store["master_keys"]["@alice:example.test"] = signing["master_key"].clone();
+        }
+        if signing["self_signing_key"].is_object() {
+            store["self_signing_keys"]["@alice:example.test"] = signing["self_signing_key"].clone();
+        }
+        if signing["user_signing_key"].is_object() {
+            store["user_signing_keys"]["@alice:example.test"] = signing["user_signing_key"].clone();
+        }
+    }
     let fresh_profile = Profile::open(tmp.path().join("fresh-device")).unwrap();
     crate::profile::private_dir(&fresh_profile.path("db")).unwrap();
     let mut new_session = opened.session.clone();
@@ -1345,6 +1560,29 @@ async fn single_room_vault_creation_invites_roles_and_empty_deletion() {
         .expect(3)
         .mount(&server)
         .await;
+    // Sharing must fail BEFORE inviting or changing power levels if the reader has no signed devices.
+    assert!(
+        vault::share(
+            &opened,
+            "!vault:example.test",
+            "@bob:example.test",
+            "viewer"
+        )
+        .await
+        .is_err()
+    );
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/keys/query"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "master_keys": {"@bob:example.test": {"keys": {"ed25519:MASTER": "m"}}},
+            "self_signing_keys": {"@bob:example.test": {"keys": {"ed25519:SSK": "s"}}},
+            "device_keys": {"@bob:example.test": {"BOBDEV": {"signatures": {"@bob:example.test": {"ed25519:SSK": "sig"}}}}},
+            "user_signing_keys": {},
+            "failures": {}
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
     for role in ["viewer", "editor", "owner"] {
         assert_eq!(
             vault::share(&opened, "!vault:example.test", "@bob:example.test", role)
@@ -1535,4 +1773,113 @@ async fn bounded_media_download_rejects_oversized_payloads() {
         .await
         .unwrap();
     assert_eq!(ok.len(), 64);
+}
+
+#[tokio::test]
+async fn oidc_discover_rejects_cross_origin_endpoints() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v1/auth_metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"issuer": server.uri()})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/openid-configuration"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "issuer": server.uri(),
+            "authorization_endpoint": "https://evil.example/authorize",
+            "token_endpoint": format!("{}/token", server.uri()),
+            "registration_endpoint": format!("{}/register", server.uri()),
+        })))
+        .mount(&server)
+        .await;
+    let err = oidc::discover(&oidc::http().unwrap(), &server.uri(), "example.test")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("origin"), "{err}");
+}
+
+#[tokio::test]
+async fn register_rejects_full_mxid_over_255_bytes() {
+    let (_tmp, profile) = profile();
+    let creds = _tmp.path().join("creds.json");
+    let err = register::run(
+        &profile,
+        register::Options {
+            homeserver: "https://backend.stage.telecrypt.io".into(),
+            server_name: "stage.telecrypt.io".into(),
+            email: "a@example.test".into(),
+            credentials_file: creds.clone(),
+            // 1 ("@") + 240 + 1 (":") + 18 ("stage.telecrypt.io") = 260 > 255
+            username: Some("a".repeat(240)),
+            email_code: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("255"), "{err}");
+    assert!(!creds.exists());
+}
+
+#[tokio::test]
+async fn delete_rejects_demoted_viewer_before_touching_physical_media() {
+    let (tmp, server, opened) = sdk_fixture().await;
+    let source = tmp.path().join("blob");
+    fs::write(&source, b"secret").unwrap();
+    let uploaded = files::upload(&opened, "!vault:example.test", &source, Some("report.pdf"))
+        .await
+        .unwrap();
+    assert_eq!(uploaded["mimetype"], "application/pdf");
+    let event_id = uploaded["id"].as_str().unwrap().to_owned();
+    let chunk = serve_sent_history(&server).await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/_matrix/client/v3/rooms/!vault:example.test/messages",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"start":"back","chunk":chunk,"state":[]})),
+        )
+        .mount(&server)
+        .await;
+    // Demote @alice:example.test to Viewer (PL 0 < m.room.redaction 50) via sync state update.
+    let demote = state_event(
+        "m.room.power_levels",
+        "",
+        json!({"users": {}, "users_default": 0, "events_default": 50, "events": {"m.room.redaction": 50}}),
+        "$demote",
+    );
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "next_batch": "sync-token-2",
+            "rooms": {"join": {"!vault:example.test": {
+                "state": {"events": [demote]},
+                "timeline": {"events": [], "prev_batch": "back", "limited": false},
+                "ephemeral": {"events": []},
+                "account_data": {"events": []},
+                "unread_notifications": {}
+            }}},
+            "device_lists": {"changed": [], "left": []},
+            "device_one_time_keys_count": {"signed_curve25519": 50},
+            "account_data": {"events": []},
+            "to_device": {"events": []}
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    opened.sync().await.unwrap();
+    Mock::given(method("DELETE"))
+        .and(path_regex(
+            r"/_matrix/client/unstable/io\.telecrypt/media/.*",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let err = files::delete(&opened, "!vault:example.test", &event_id)
+        .await
+        .unwrap_err();
+    assert_eq!(err.details["code"], "M_FORBIDDEN");
+    opened.close().await.unwrap();
 }

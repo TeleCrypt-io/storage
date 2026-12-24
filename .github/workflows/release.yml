@@ -27,14 +27,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-node@v7.0.0
-        if: startsWith(github.ref_name, 'storage-web-v')
+      - uses: actions/setup-node@v7.2.0
+        if: startsWith(github.ref_name, 'storage-web-v') || startsWith(github.ref_name, 'storage-sdk-v')
         with:
           node-version-file: .node-version
+          registry-url: https://registry.npmjs.org
           package-manager-cache: false
 
       - name: Pin npm to the selected source version
-        if: startsWith(github.ref_name, 'storage-web-v')
+        if: startsWith(github.ref_name, 'storage-web-v') || startsWith(github.ref_name, 'storage-sdk-v')
         shell: bash
         run: |
           set -euo pipefail
@@ -82,9 +83,19 @@ jobs:
         with:
           name: prepared-release
           path: release/${{ env.RELEASE_TAG }}/
+      - uses: actions/setup-node@v7.2.0
+        if: startsWith(github.ref_name, 'storage-sdk-v')
+        with:
+          node-version: "24.22.1"
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
       - uses: actions/attest@v4
         with:
           subject-path: release/${{ env.RELEASE_TAG }}/*
+
+      - name: Publish the Storage SDK npm package
+        if: startsWith(github.ref_name, 'storage-sdk-v')
+        run: npm publish release/"$RELEASE_TAG"/*.tgz --ignore-scripts --access public
 
       - name: Publish the GitHub release
         env:

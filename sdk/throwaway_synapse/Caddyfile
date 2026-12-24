@@ -1,0 +1,36 @@
+# Front door for the throwaway MAS-delegated Synapse stack. The homeserver
+# origin serves Matrix. MAS is published on a separate local auth origin.
+# See https://element-hq.github.io/matrix-authentication-service/setup/homeserver.html
+{
+	servers :8008 {
+		protocols h1
+	}
+}
+
+# Exercise clients with an auth issuer separate from the homeserver origin.
+:8081 {
+	reverse_proxy throwaway-mas:8080
+}
+
+:8008 {
+	@mas_compat path /_matrix/client/*/logout /_matrix/client/*/refresh
+	handle @mas_compat {
+		reverse_proxy throwaway-mas:8080
+	}
+
+	@owner_media path /_matrix/client/unstable/io.telecrypt/media/*
+	handle @owner_media {
+		uri replace /_matrix/client/unstable/io.telecrypt/media/ /_telecrypt/media/
+		reverse_proxy throwaway-synapse:7608
+	}
+
+	@matrix path /_matrix/*
+	handle @matrix {
+		reverse_proxy throwaway-synapse:7608
+	}
+
+	# MAS owns its native root, OAuth and account routes.
+	handle {
+		reverse_proxy throwaway-mas:8080
+	}
+}

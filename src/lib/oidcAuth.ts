@@ -1,249 +1,118 @@
 /**
- * OIDC/MAS login for the web UI: authorization-code + PKCE. Thin browser
- * adapter over the shared `src/core/oidc.ts` protocol calls (discovery, DCR,
- * PKCE URL building, token exchange).
- *
- * PKCE code_verifier + state are persisted by the published storage SDK in
- * window.sessionStorage; the transient state is cleared when a transaction
- * ends. This module persists the
- * non-secret DCR client_id in localStorage keyed by issuer, so repeat logins
- * against the same homeserver don't re-register a new client every time. The
- * Matrix device id is tab-scoped in sessionStorage with the session tokens.
+ * Direct browser OIDC/MAS login, callback handling, and session revocation.
  */
 import {
-  discoverOidcIssuer,
-  registerClient,
   beginAuthorizationCodeFlow,
   completeAuthorizationCodeFlow,
+  discoverOidcIssuer,
   extractDeviceIdFromScope,
+  registerClient,
+  requestServerLogout,
   validateOidcEndpoint,
   whoAmI,
 } from "./core";
-import type { Session } from "./session";
+import { getRuntimeSettings } from "./buildConfig";
 import {
   clearOidcTransientState,
   clearSession,
-  assertSessionStorageWritable,
-  loadPendingRevocations,
-  loadOidcLoginIntent,
-  loadSession,
-  saveOidcLoginIntent,
-  savePendingRevocation,
-  sameSessionIdentity,
   isRuntimeMatrixDeviceId,
   isRuntimeMatrixUserId,
-  SESSION_CLEANUP_PERSISTENCE_ERROR,
-  SESSION_CLEANUP_PENDING_ERROR,
-  SESSION_PERSISTENCE_ERROR,
-  SESSION_STORAGE_UNAVAILABLE,
+  loadSession,
+  saveSession,
+  type Session,
 } from "./session";
-import { getRuntimeSettings } from "./buildConfig";
-import {
-  classifyOidcCallback,
-  readOidcCallbackParams,
-  scrubOidcCallbackParams,
-} from "./oidcCallback";
-import { revokeOrRemember } from "./revokeSession";
-import { sanitizeDiagnosticError } from "./errorDetails";
 
 const CLIENT_ID_PREFIX = "telecrypt-io-ui:oidc-client:";
 const DEVICE_ID_PREFIX = "telecrypt-io-ui:device:";
-
-const SAFE_CALLBACK_MESSAGES = new Set([
-  "Sign-in failed",
-  "Sign-in was cancelled",
-  "OIDC callback homeserver does not match the configured environment",
-  "OIDC callback issuer does not match the configured environment",
-  "OIDC callback issuer could not be verified",
-  "OIDC callback client identity could not be verified",
-  "OIDC device identity could not be verified",
-  "OIDC Matrix identity could not be verified",
-  "completeOidcLoginFromCallback: granted scope did not include a device_id",
-  SESSION_CLEANUP_PENDING_ERROR,
-  SESSION_CLEANUP_PERSISTENCE_ERROR,
-  SESSION_PERSISTENCE_ERROR,
-  SESSION_STORAGE_UNAVAILABLE,
-  "Browser persistent storage is unavailable",
-]);
-
-function publicFailure(message: string, failures: readonly unknown[]): Error {
-  const causes = failures.filter((failure) => failure !== undefined);
-  if (causes.length === 0) return new Error(message);
-  if (causes.length === 1) return new Error(message, { cause: causes[0] });
-  return new AggregateError(causes, message, { cause: causes[0] });
-}
-
-function safeCallbackFailure(error: unknown): Error {
-  const message = error instanceof Error && SAFE_CALLBACK_MESSAGES.has(error.message)
-    ? error.message
-    : "Sign-in failed";
-  return publicFailure(message, [sanitizeDiagnosticError(error)]);
-}
-
-function clearTransientOrThrow(primary: Error): never {
-  try {
-    clearOidcTransientState();
-  } catch (error) {
-    throw publicFailure(primary.message, [primary, error]);
-  }
-  throw primary;
-}
-
-function clearSessionOrThrow(primary: Error): never {
-  try {
-    clearSession();
-  } catch (error) {
-    throw publicFailure(primary.message, [primary, error]);
-  }
-  throw primary;
-}
-
-function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) throw new DOMException("Sign-in is no longer active", "AbortError");
-}
+const REVOKE_TIMEOUT_MS = 10_000;
 
 function redirectUri(): string {
-  return window.location.origin + "/";
+  return `${window.location.origin}/`;
 }
 
-function isRuntimeHomeserver(candidate: string, runtime: string): boolean {
-  try {
-    return new URL(candidate).href === new URL(runtime).href;
-  } catch {
-    return false;
-  }
-}
-
-function persistentStore(): Storage {
-  try {
-    return window.localStorage;
-  } catch (error) {
-    throw new Error("Browser persistent storage is unavailable", { cause: error });
-  }
-}
-
-function loadCachedClientId(issuer: string): string | null {
-  let cached: string | null;
-  try {
-    cached = persistentStore().getItem(CLIENT_ID_PREFIX + issuer);
-  } catch (error) {
-    throw new Error("Browser persistent storage is unavailable", { cause: error });
-  }
-  return cached;
-}
-
-function cacheClientId(issuer: string, clientId: string): void {
-  try {
-    const store = persistentStore();
-    const key = CLIENT_ID_PREFIX + issuer;
-    store.setItem(key, clientId);
-  } catch (error) {
-    throw new Error("Browser persistent storage is unavailable", { cause: error });
-  }
-}
-
-/**
- * Returns this tab's stable Matrix device id for the given issuer, creating
- * and persisting one on first use. Session state is intentionally tab-scoped,
- * so a separate tab also gets a separate device and login transaction.
- */
 function loadOrCreateDeviceId(issuer: string): string {
-  const key = DEVICE_ID_PREFIX + issuer;
-  try {
-    const store = window.sessionStorage;
-    const existing = store.getItem(key);
-    if (existing && /^[0-9A-F]{10}$/.test(existing)) return existing;
-    const bytes = new Uint8Array(5);
-    crypto.getRandomValues(bytes);
-    const deviceId = Array.from(bytes, (b) => b.toString(16).padStart(2, "0"))
-      .join("")
-      .toUpperCase();
-    store.setItem(key, deviceId);
-    return deviceId;
-  } catch (error) {
-    throw new Error("Browser session storage is unavailable", { cause: error });
-  }
+  const key = `${DEVICE_ID_PREFIX}${issuer}`;
+  const existing = window.sessionStorage.getItem(key);
+  if (existing && /^[0-9A-F]{10}$/.test(existing)) return existing;
+  const bytes = crypto.getRandomValues(new Uint8Array(5));
+  const id = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+  window.sessionStorage.setItem(key, id);
+  return id;
 }
 
-async function cleanPendingRevocations(
-  clearMatchingSession: boolean,
-  signal?: AbortSignal,
-): Promise<void> {
-  for (const pending of loadPendingRevocations()) {
-    throwIfAborted(signal);
-    const cleanupError = await revokeOrRemember(pending, signal);
-    if (cleanupError) throw cleanupError;
-    try {
-      throwIfAborted(signal);
-      if (clearMatchingSession && loadSession()?.accessToken === pending.accessToken) {
-        clearSession();
-      }
-    } catch (error) {
-      // revokeOrRemember removes the pending marker after remote revocation.
-      // Restore it if any dependent local cleanup fails so a stale matching
-      // session is never left without its retry record.
-      let restored = false;
-      try {
-        restored = savePendingRevocation(pending);
-      } catch (persistenceError) {
-        throw publicFailure(SESSION_CLEANUP_PERSISTENCE_ERROR, [error, persistenceError]);
-      }
-      if (restored) throw error;
-      throw publicFailure(SESSION_CLEANUP_PERSISTENCE_ERROR, [
-        error,
-        new Error(SESSION_CLEANUP_PERSISTENCE_ERROR),
-      ]);
+export function clearDeviceId(issuer: string): void {
+  window.sessionStorage.removeItem(`${DEVICE_ID_PREFIX}${issuer}`);
+}
+
+function readCallbackParams(): URLSearchParams {
+  const params = new URLSearchParams(window.location.search || "");
+  if (window.location.hash.startsWith("#")) {
+    for (const [k, v] of new URLSearchParams(window.location.hash.slice(1))) {
+      params.append(k, v);
     }
   }
+  return params;
 }
 
-/**
- * Starts the OIDC login flow: discovery → DCR (cached) → PKCE authorization
- * URL → redirect. Never returns normally on success (navigates away);
- * throws before redirecting if discovery/DCR fail.
- */
+export function hasOidcCallback(): boolean {
+  const params = readCallbackParams();
+  return params.has("code") || params.has("error") || params.has("state");
+}
+
+export function hasMatchingOidcCallback(): boolean {
+  const params = readCallbackParams();
+  const state = params.get("state");
+  if (!state) return false;
+  return Boolean(window.sessionStorage.getItem(`telecrypt:oauth2:pkce:v1:${state}`));
+}
+
+/** Revokes an existing session on MAS/Matrix, updating persisted tokens if a fallback refresh rotates them. */
+export async function revokeSessionOnServer(session: Session, signal?: AbortSignal): Promise<void> {
+  const { homeserver } = getRuntimeSettings();
+  if (session.homeserver !== homeserver) {
+    throw new Error("Session homeserver does not match configured environment");
+  }
+  const metadata = await discoverOidcIssuer(homeserver, signal);
+  if (validateOidcEndpoint(metadata.issuer, "OIDC issuer") !== session.oidcIssuer) {
+    throw new Error("Authentication issuer changed; end the session in the original account settings.");
+  }
+  await requestServerLogout(
+    {
+      homeserver: session.homeserver,
+      accessToken: session.accessToken,
+      refreshToken: session.refreshToken,
+      oidcIssuer: metadata.issuer,
+      oidcClientId: session.oidcClientId,
+      oidcTokenEndpoint: metadata.token_endpoint,
+      oidcRevocationEndpoint: metadata.revocation_endpoint,
+    },
+    REVOKE_TIMEOUT_MS,
+    signal,
+    (refreshed) => {
+      saveSession({
+        ...session,
+        accessToken: refreshed.accessToken,
+        refreshToken: refreshed.refreshToken,
+      });
+    },
+  );
+}
+
+/** Discovers MAS, registers a dynamic client if needed, and redirects to PKCE sign-in. */
 export async function beginOidcLogin(signal?: AbortSignal): Promise<void> {
-  throwIfAborted(signal);
-  assertSessionStorageWritable();
   clearOidcTransientState();
-  await cleanPendingRevocations(true, signal);
-  let existingSession = loadSession();
-  while (existingSession) {
-    throwIfAborted(signal);
-    const cleanupError = await revokeOrRemember(existingSession, signal);
-    if (cleanupError) throw cleanupError;
-    throwIfAborted(signal);
-    const rotatedSession = loadSession();
-    if (rotatedSession && !sameSessionIdentity(rotatedSession, existingSession)) {
-      throw new Error("Session changed during sign-in; try again");
-    }
-    if (
-      !rotatedSession ||
-      (rotatedSession.accessToken === existingSession.accessToken &&
-        rotatedSession.refreshToken === existingSession.refreshToken)
-    ) {
-      existingSession = null;
-    } else {
-      existingSession = rotatedSession;
-    }
+  const existing = loadSession();
+  if (existing) {
+    await revokeSessionOnServer(existing, signal);
+    clearDeviceId(existing.oidcIssuer);
+    clearSession();
   }
-  clearSession();
-  throwIfAborted(signal);
   const { homeserver } = getRuntimeSettings();
   const authMetadata = await discoverOidcIssuer(homeserver, signal);
-  const oidcIssuer = validateOidcEndpoint(authMetadata.issuer, "OIDC issuer");
-  validateOidcEndpoint(authMetadata.authorization_endpoint, "OIDC authorization endpoint");
-  validateOidcEndpoint(
-    authMetadata.token_endpoint,
-    "OIDC token endpoint",
-  );
-  validateOidcEndpoint(
-    authMetadata.registration_endpoint,
-    "OIDC registration endpoint",
-  );
-
-  let clientId = loadCachedClientId(oidcIssuer);
-  if (!clientId || clientId.trim() === "") {
+  const issuer = validateOidcEndpoint(authMetadata.issuer, "OIDC issuer");
+  const cacheKey = `${CLIENT_ID_PREFIX}${issuer}`;
+  let clientId = window.localStorage.getItem(cacheKey)?.trim() ?? "";
+  if (!clientId) {
     clientId = await registerClient(
       authMetadata,
       {
@@ -251,151 +120,98 @@ export async function beginOidcLogin(signal?: AbortSignal): Promise<void> {
         clientUri: redirectUri(),
         applicationType: "web",
         redirectUris: [redirectUri()],
-        contacts: undefined,
-        tosUri: undefined,
-        policyUri: undefined,
       },
       signal,
     );
-    throwIfAborted(signal);
-    cacheClientId(oidcIssuer, clientId);
+    window.localStorage.setItem(cacheKey, clientId);
   }
-
-  throwIfAborted(signal);
   const url = await beginAuthorizationCodeFlow({
     authMetadata,
     clientId,
     homeserverUrl: homeserver,
     redirectUri: redirectUri(),
-    deviceId: loadOrCreateDeviceId(oidcIssuer),
+    deviceId: loadOrCreateDeviceId(issuer),
     signal,
   });
-  throwIfAborted(signal);
-  const redirect = new URL(url);
-  const states = redirect.searchParams.getAll("state");
-  if (states.length !== 1 || !states[0] || !saveOidcLoginIntent({ state: states[0] })) {
-    clearTransientOrThrow(new Error(SESSION_PERSISTENCE_ERROR));
-  }
-  throwIfAborted(signal);
-  window.location.href = redirect.toString();
+  window.location.href = url;
 }
 
-/**
- * Completes the authorization-code exchange from the current URL's
- * query or fragment response parameters, confirms identity via `/whoami`, and
- * clears the response from the address bar (so a reload doesn't try to replay
- * the one-time code). Returns a validated `Session` for the active tab.
- */
+/** Completes OAuth callback handling, scrubs URL parameters immediately, and confirms Matrix identity. */
 export async function completeOidcLoginFromCallback(signal?: AbortSignal): Promise<Session> {
-  throwIfAborted(signal);
-  const callbackKind = classifyOidcCallback(window.location);
-  const params = readOidcCallbackParams(window.location);
+  const params = readCallbackParams();
   const code = params.get("code");
   const state = params.get("state");
-  const callbackError = params.get("error");
+  const error = params.get("error");
   const callbackIssuer = params.get("iss");
 
-  // Remove all OAuth response fields before any asynchronous exchange. A failed exchange,
-  // denial, or reload must never leave a one-time code, state, or provider error in history.
-  scrubOidcCallbackParams(window.location);
+  // Always scrub one-time OAuth parameters before any async call.
+  window.history.replaceState({}, "", window.location.pathname || "/");
 
-  if (callbackKind !== "success" && callbackKind !== "error") {
-    clearTransientOrThrow(new Error("Sign-in callback was malformed"));
+  const { homeserver, serverName } = getRuntimeSettings();
+  if (error) {
+    clearOidcTransientState();
+    if (error === "invalid_client" || error === "unauthorized_client") {
+      try {
+        const meta = await discoverOidcIssuer(homeserver, signal);
+        window.localStorage.removeItem(`${CLIENT_ID_PREFIX}${validateOidcEndpoint(meta.issuer, "OIDC issuer")}`);
+      } catch {
+        // Best-effort cache reset.
+      }
+    }
+    throw new Error(error === "access_denied" ? "Sign-in was cancelled" : "Sign-in failed");
   }
-  assertSessionStorageWritable();
-  const intent = loadOidcLoginIntent();
-  if (!intent || !state || state !== intent.state) {
-    clearTransientOrThrow(new Error("Sign-in callback state could not be verified"));
-  }
-  try {
-    await cleanPendingRevocations(false, signal);
-  } catch (error) {
-    clearTransientOrThrow(safeCallbackFailure(error));
-  }
-
-  if (callbackError) {
-    clearSessionOrThrow(
-      new Error(callbackError === "access_denied" ? "Sign-in was cancelled" : "Sign-in failed"),
-    );
-  }
-  if (!code || !state) {
-    clearSessionOrThrow(new Error("Sign-in failed"));
+  if (!code || !state || params.getAll("code").length !== 1 || params.getAll("state").length !== 1) {
+    clearOidcTransientState();
+    throw new Error("Sign-in callback was malformed");
   }
 
   let completed: Awaited<ReturnType<typeof completeAuthorizationCodeFlow>>;
   try {
-    completed = await completeAuthorizationCodeFlow(
-      code,
-      state,
-      signal,
-    );
-  } catch (error) {
-    clearSessionOrThrow(safeCallbackFailure(error));
+    completed = await completeAuthorizationCodeFlow(code, state, signal);
+  } catch (err) {
+    if (err instanceof Error && /(invalid_client|unauthorized_client)/i.test(err.message)) {
+      try {
+        const meta = await discoverOidcIssuer(homeserver, signal);
+        window.localStorage.removeItem(`${CLIENT_ID_PREFIX}${validateOidcEndpoint(meta.issuer, "OIDC issuer")}`);
+      } catch {
+        // Best-effort cache reset.
+      }
+    }
+    throw err;
   }
+
   const { tokenResponse, oidcClientSettings, homeserverUrl } = completed;
-  const accessToken = tokenResponse.access_token;
-  const { homeserver, serverName } = getRuntimeSettings();
-  const homeserverIsRuntime = isRuntimeHomeserver(homeserverUrl, homeserver);
-  let oidcIssuer: string | undefined = typeof oidcClientSettings.issuer === "string"
-    ? oidcClientSettings.issuer
-    : undefined;
+  const oidcIssuer = validateOidcEndpoint(oidcClientSettings.issuer, "OIDC issuer");
+  const refreshToken = tokenResponse.refresh_token;
+  const deviceId = extractDeviceIdFromScope(tokenResponse.scope ?? "");
+  const sessionDraft: Session = {
+    homeserver,
+    userId: "",
+    deviceId: deviceId ?? "",
+    accessToken: tokenResponse.access_token,
+    oidcIssuer,
+    refreshToken: refreshToken ?? "",
+    oidcClientId: oidcClientSettings.clientId,
+  };
 
   try {
-    throwIfAborted(signal);
-    if (!homeserverIsRuntime) {
+    if (new URL(homeserverUrl).href !== new URL(homeserver).href) {
       throw new Error("OIDC callback homeserver does not match the configured environment");
     }
-    oidcIssuer = validateOidcEndpoint(oidcClientSettings.issuer, "OIDC issuer");
-    clearSession();
     if (callbackIssuer !== null && validateOidcEndpoint(callbackIssuer, "OIDC callback issuer") !== oidcIssuer) {
       throw new Error("OIDC callback issuer could not be verified");
     }
-    const expectedClientId = loadCachedClientId(oidcIssuer);
-    if (!expectedClientId || oidcClientSettings.clientId !== expectedClientId) {
-      throw new Error("OIDC callback client identity could not be verified");
+    if (!refreshToken) throw new Error("Sign-in did not return a refresh token");
+    if (!deviceId || !isRuntimeMatrixDeviceId(deviceId)) {
+      throw new Error("Granted OIDC scope did not include a valid device_id");
     }
-
-    const refreshToken = tokenResponse.refresh_token;
-    if (!refreshToken) throw new Error("Sign-in failed");
-    const deviceId = extractDeviceIdFromScope(tokenResponse.scope ?? "");
-    if (!deviceId) {
-      throw new Error("completeOidcLoginFromCallback: granted scope did not include a device_id");
-    }
-
-    const who = await whoAmI(homeserver, accessToken, serverName, signal);
-    if (who.deviceId !== deviceId) {
-      throw new Error("OIDC device identity could not be verified");
-    }
-    if (!isRuntimeMatrixUserId(who.userId) || !isRuntimeMatrixDeviceId(who.deviceId)) {
+    const who = await whoAmI(homeserver, tokenResponse.access_token, serverName, signal);
+    if (who.deviceId !== deviceId || !isRuntimeMatrixUserId(who.userId)) {
       throw new Error("OIDC Matrix identity could not be verified");
     }
-
-    if (loadPendingRevocations().length !== 0) throw new Error(SESSION_CLEANUP_PENDING_ERROR);
-    return {
-      homeserver,
-      userId: who.userId,
-      deviceId,
-      accessToken,
-      oidcIssuer,
-      refreshToken,
-      oidcClientId: oidcClientSettings.clientId,
-    };
-  } catch (error) {
-    // The authorization server has already issued a bearer token. Revoke it before
-    // reporting a callback validation failure; if that request is uncertain, retain
-    // only a tab-scoped retry record so the next sign-in attempt can retry revocation.
-    const primary = safeCallbackFailure(error);
-    if (homeserverIsRuntime) {
-      const target = {
-        homeserver,
-        accessToken,
-        oidcIssuer,
-        refreshToken: tokenResponse.refresh_token,
-        oidcClientId: oidcClientSettings.clientId,
-      };
-      const cleanupError = await revokeOrRemember(target, signal, primary);
-      if (cleanupError) throw cleanupError;
-    }
-    throw primary;
+    return { ...sessionDraft, userId: who.userId, deviceId, refreshToken };
+  } catch (err) {
+    await revokeSessionOnServer(sessionDraft, signal).catch(() => undefined);
+    throw err;
   }
 }

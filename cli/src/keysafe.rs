@@ -1,6 +1,6 @@
 use crate::{
     output::{Context, Error, Result},
-    profile::{Profile, new_private_file},
+    profile::{Profile, new_private_file, private_metadata},
     register,
     session::Opened,
 };
@@ -26,12 +26,33 @@ pub fn local(profile: &Profile) -> Result<LocalSafe> {
 }
 
 async fn native_ready(opened: &Opened) -> Result<bool> {
-    Ok(opened
-        .client
-        .encryption()
-        .cross_signing_status()
-        .await
-        .is_some_and(|s| s.is_complete())
+    let own_device_signed = match (opened.client.user_id(), opened.client.device_id()) {
+        (Some(user_id), Some(device_id)) => {
+            let enc = opened.client.encryption();
+            let signed = enc
+                .get_device(user_id, device_id)
+                .await
+                .context("cannot inspect current device signature")?
+                .is_some_and(|d| d.is_cross_signed_by_owner());
+            if signed {
+                true
+            } else {
+                let _ = enc.request_user_identity(user_id).await;
+                enc.get_device(user_id, device_id)
+                    .await
+                    .context("cannot inspect current device signature")?
+                    .is_some_and(|d| d.is_cross_signed_by_owner())
+            }
+        }
+        _ => false,
+    };
+    Ok(own_device_signed
+        && opened
+            .client
+            .encryption()
+            .cross_signing_status()
+            .await
+            .is_some_and(|s| s.is_complete())
         && opened.client.encryption().backups().are_enabled().await
         && opened
             .client
@@ -93,7 +114,8 @@ pub async fn setup(opened: &Opened, output: Option<&Path>) -> Result<Value> {
     } else {
         None
     };
-    if state.pending.is_none() {
+    let resuming_pending = state.pending.is_some();
+    if !resuming_pending {
         if opened
             .client
             .encryption()
@@ -117,7 +139,19 @@ pub async fn setup(opened: &Opened, output: Option<&Path>) -> Result<Value> {
     }
     let pending = state.pending.as_ref().unwrap();
     if let Some(output) = output {
-        new_private_file(output, format!("{}\n", pending.key).as_bytes())?;
+        let expected = format!("{}\n", pending.key);
+        if resuming_pending && std::fs::symlink_metadata(output).is_ok() {
+            private_metadata(output, false)?;
+            let existing = std::fs::read(output)
+                .context("cannot inspect existing Recovery Key output file")?;
+            if existing != expected.as_bytes() {
+                return Err(Error::new(
+                    "existing output file does not match the pending Recovery Key; refusing to overwrite",
+                ));
+            }
+        } else {
+            new_private_file(output, expected.as_bytes())?;
+        }
     }
     use matrix_sdk::ruma::events::{
         EventContentFromType, secret_storage::key::SecretStorageKeyEventContent,

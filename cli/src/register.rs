@@ -270,13 +270,15 @@ pub async fn run(profile: &Profile, options: Options) -> Result<Value> {
         oidc::random_id(12)?.to_ascii_lowercase()
     ));
     if username.is_empty()
-        || username.len() > 255
+        || 1 + username.len() + 1 + options.server_name.len() > 255
         || !username.as_bytes()[0].is_ascii_alphanumeric()
         || !username
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._=-".contains(&b))
     {
-        return Err(Error::new("username must be a lowercase Matrix localpart"));
+        return Err(Error::new(
+            "username must be a valid lowercase Matrix localpart within the 255-byte MXID limit",
+        ));
     }
     let password = zeroize::Zeroizing::new(oidc::random_id(32)?);
     // This durable, exclusive file creation must precede every network request.

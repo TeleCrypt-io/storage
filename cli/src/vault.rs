@@ -174,6 +174,49 @@ pub async fn delete(opened: &Opened, id: &str) -> Result<Value> {
     Ok(json!({"id":id,"deleted":true}))
 }
 
+async fn verify_reader_key_safe(opened: &Opened, user_id: &str) -> Result<()> {
+    let keys = opened
+        .session
+        .request(
+            &opened.http,
+            Method::POST,
+            "/_matrix/client/v3/keys/query",
+            Some(&json!({"device_keys": { user_id: [] }})),
+        )
+        .await?;
+    let has_master = keys["master_keys"][user_id].is_object();
+    let self_signing_key_ids: Vec<&str> = keys["self_signing_keys"][user_id]["keys"]
+        .as_object()
+        .map(|map| {
+            map.keys()
+                .map(String::as_str)
+                .filter(|k| k.starts_with("ed25519:"))
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_signed_device = keys["device_keys"][user_id]
+        .as_object()
+        .is_some_and(|devices| {
+            devices.values().any(|device| {
+                device["signatures"][user_id]
+                    .as_object()
+                    .is_some_and(|sigs| {
+                        self_signing_key_ids.iter().any(|key_id| {
+                            sigs.get(*key_id)
+                                .and_then(Value::as_str)
+                                .is_some_and(|sig| !sig.is_empty())
+                        })
+                    })
+            })
+        });
+    if !has_master || self_signing_key_ids.is_empty() || !has_signed_device {
+        return Err(Error::new(
+            "The reader must set up or unlock their Decryption Key Safe before sharing",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn share(opened: &Opened, id: &str, user_id: &str, role: &str) -> Result<Value> {
     let room = room(opened, id, false).await?;
     let user = UserId::parse(user_id).context("invalid Matrix user ID")?;
@@ -187,6 +230,12 @@ pub async fn share(opened: &Opened, id: &str, user_id: &str, role: &str) -> Resu
         .get_member(&user)
         .await
         .context("cannot inspect vault member")?;
+    let needs_invite = !membership
+        .as_ref()
+        .is_some_and(|m| matches!(m.membership().as_str(), "join" | "invite"));
+    if needs_invite {
+        verify_reader_key_safe(opened, user_id).await?;
+    }
     if membership
         .as_ref()
         .is_some_and(|m| m.membership().as_str() == "ban")
@@ -200,10 +249,7 @@ pub async fn share(opened: &Opened, id: &str, user_id: &str, role: &str) -> Resu
     room.update_power_levels(vec![(&user, level.into())])
         .await
         .context("cannot update vault participant power level")?;
-    if !membership
-        .as_ref()
-        .is_some_and(|m| matches!(m.membership().as_str(), "join" | "invite"))
-    {
+    if needs_invite {
         room.invite_user_by_id(&user).await.map_err(|_| Error::partial(
             "participant role was updated but invitation failed; retry vault share",
             json!({"code":"MUTATION_PARTIAL","outcome":"role-updated-invitation-pending","vaultId":id,"userId":user_id,"role":role})

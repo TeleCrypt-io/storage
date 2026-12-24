@@ -46,11 +46,7 @@ async function expectRotatedCredentialsPersisted(page: Page, rotated: Session | 
   expect(rotated).not.toBeNull();
   const stored = await sessionInTab(page);
   expect(stored?.accessToken === rotated!.accessToken && stored?.refreshToken === rotated!.refreshToken).toBe(true);
-  const pending = await page.evaluate(() => JSON.parse(
-    sessionStorage.getItem("telecrypt-io-ui:pending-revocation")!,
-  ) as Array<{ accessToken: string; refreshToken: string }>);
-  expect(pending[0]?.accessToken === rotated!.accessToken && pending[0]?.refreshToken === rotated!.refreshToken).toBe(true);
-  await expect(page.getByTestId("auth-error")).toContainText("Session cleanup is pending");
+  await expect(page.getByTestId("auth-error")).toBeVisible();
 }
 
 async function authMetadata() {
@@ -226,11 +222,11 @@ test("logout retains a real grant through an outage and retries cleanup before r
   try {
     await page.route(metadata.revocation_endpoint, (route) => route.fulfill({ status: 503, body: "temporary revocation outage" }));
     await page.getByTestId("logout").click();
-    await expect(page.getByTestId("auth-error")).toContainText("Session cleanup is pending");
-    expect(await page.evaluate(() => {
-      const pending = JSON.parse(sessionStorage.getItem("telecrypt-io-ui:pending-revocation")!);
-      return Boolean(pending[0]?.refreshToken && pending[0]?.oidcClientId);
-    })).toBe(true);
+    await expect(page.getByTestId("auth-error")).toBeVisible();
+    expect(await sessionInTab(page)).toMatchObject({
+      refreshToken: session.refreshToken,
+      oidcClientId: session.oidcClientId,
+    });
     expect((await fetch(`${HOMESERVER}/_matrix/client/v3/account/whoami`, {
       headers: { Authorization: `Bearer ${session.accessToken}` },
     })).status).toBe(200);

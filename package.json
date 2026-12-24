@@ -1,16 +1,22 @@
 {
   "name": "@telecrypt-io/storage-web",
   "private": true,
-  "version": "0.5.1",
+  "version": "0.5.2",
   "license": "BUSL-1.1",
   "packageManager": "npm@11.19.0",
+  "workspaces": [
+    "sdk"
+  ],
   "engines": {
     "node": ">=24.22.1"
   },
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "build:sdk": "npm -w sdk run build",
+    "lint:sdk": "npm -w sdk run lint",
+    "test:sdk": "npm -w sdk run test:unit",
+    "build": "npm run build:sdk && tsc -b && vite build",
     "build:deployment": "npm run build && node scripts/render-deployment.mjs dist \"$SERVER_NAME\"",
     "lint": "oxlint src test",
     "preview": "vite preview",
@@ -19,7 +25,7 @@
     "e2e": "playwright test"
   },
   "dependencies": {
-    "@telecrypt-io/storage": "0.13.1",
+    "@telecrypt-io/storage": "0.14.0",
     "buffer": "6.0.3",
     "react": "19.2.8",
     "react-dom": "19.2.8",

@@ -209,8 +209,17 @@ pub async fn upload(opened: &Opened, id: &str, path: &Path, name: Option<&str>) 
         receipt.outcome = "media-uploaded".into();
         opened.profile.write(&receipt.name, &receipt)?;
         info["url"] = json!(receipt.media_id);
-        let mimetype = mime_guess::from_path(path).first_or_octet_stream().to_string();
+        let mimetype = mime_guess::from_path(&name)
+            .first()
+            .or_else(|| mime_guess::from_path(path).first())
+            .unwrap_or(mime::APPLICATION_OCTET_STREAM)
+            .to_string();
         let content = attachment(&name, &mimetype, data.len(), info)?;
+        // Refresh room membership immediately before encrypting so any removed reader
+        // triggers outbound Megolm session rotation.
+        room.sync_members()
+            .await
+            .context("cannot refresh vault membership before upload")?;
         opened.mark_backup()?;
         receipt.outcome = "event-send-unconfirmed".into();
         opened.profile.write(&receipt.name, &receipt)?;
@@ -272,10 +281,23 @@ fn redacted_ids(events: &[Event]) -> HashSet<String> {
 }
 
 pub fn contains_active_files(events: &[Event]) -> Result<bool> {
+    let redacted = redacted_ids(events);
+    for e in events {
+        let Some(id) = e.raw["event_id"].as_str() else {
+            return Err(Error::new("room history contains an event with no ID"));
+        };
+        if redacted.contains(id) {
+            continue;
+        }
+        if e.raw["type"] == "m.room.encrypted" && e.raw["content"]["ciphertext"].is_string() {
+            return Err(Error::new(
+                "room history contains undecryptable events; restore room keys before deleting vault",
+            ));
+        }
+    }
     if !fold_events(events)?.is_empty() {
         return Ok(true);
     }
-    let redacted = redacted_ids(events);
     // A plaintext or malformed file still makes a vault nonempty. Such events
     // must not disappear merely because they are excluded from encrypted listing.
     Ok(events.iter().any(|e| {
@@ -293,23 +315,21 @@ pub fn fold_events(events: &[Event]) -> Result<Vec<FileEntry>> {
     let mut files: BTreeMap<String, FileEntry> = BTreeMap::new();
     for e in events {
         let Some(id) = e.raw["event_id"].as_str() else {
-            return Err(Error::new("room history contains an event with no ID"));
+            continue;
         };
         if redacted.contains(id) {
             continue;
         }
         let content = &e.raw["content"];
         if e.raw["type"] == "m.room.encrypted" && content["ciphertext"].is_string() {
-            return Err(Error::new(
-                "room history contains undecryptable events; restore room keys before listing or deleting vault contents",
-            ));
+            continue;
         }
         if !e.encrypted || e.raw["type"] != "m.room.message" {
             continue;
         }
-        let sender = e.raw["sender"]
-            .as_str()
-            .ok_or_else(|| Error::new("file event lacks sender"))?;
+        let Some(sender) = e.raw["sender"].as_str() else {
+            continue;
+        };
         if content["m.relates_to"]["rel_type"] == "m.replace" {
             let Some(target) = content["m.relates_to"]["event_id"].as_str() else {
                 continue;
@@ -322,15 +342,21 @@ pub fn fold_events(events: &[Event]) -> Result<Vec<FileEntry>> {
                 && replacement["msgtype"] == "m.file"
                 && replacement["file"] == original.content["file"]
                 && let Some(name) = path_name(replacement)
+                && validate_path(name).is_ok()
             {
-                validate_path(name)?;
                 original.name = name.into();
-                original.content = replacement.clone();
+                original.content["body"] = json!(name);
+                original.content["filename"] = json!(name);
+                original.content["io.telecrypt.path"] = json!(name);
                 original.replacements.push(id.into());
             }
         } else if content["msgtype"] == "m.file" && content["file"].is_object() {
-            let name = path_name(content).ok_or_else(|| Error::new("file event lacks filename"))?;
-            validate_path(name)?;
+            let Some(name) = path_name(content) else {
+                continue;
+            };
+            if validate_path(name).is_err() {
+                continue;
+            }
             files.insert(
                 id.into(),
                 FileEntry {
@@ -343,7 +369,9 @@ pub fn fold_events(events: &[Event]) -> Result<Vec<FileEntry>> {
             );
         }
     }
-    Ok(files.into_values().collect())
+    let mut result: Vec<FileEntry> = files.into_values().collect();
+    result.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    Ok(result)
 }
 
 pub async fn history(room: &Room) -> Result<Vec<Event>> {
@@ -444,6 +472,25 @@ pub async fn download(opened: &Opened, id: &str, file_id: &str, dest: &Path) -> 
     let encrypted =
         media::download(&opened.http, &opened.session, file.media()?, MAX_UPLOAD).await?;
     let bytes = decrypt(&encrypted, &file.content["file"])?;
+    if bytes.len() as u64 > MAX_UPLOAD {
+        return Err(Error::code(
+            "decrypted file exceeds the 128 MiB limit",
+            "FILE_TOO_LARGE",
+        ));
+    }
+    if let Some(size_val) = file.content.get("info").and_then(|i| i.get("size"))
+        && !size_val.is_null()
+    {
+        let expected = size_val
+            .as_u64()
+            .filter(|&n| n <= MAX_UPLOAD)
+            .ok_or_else(|| Error::new("encrypted file metadata has an invalid size"))?;
+        if bytes.len() as u64 != expected {
+            return Err(Error::new(
+                "decrypted file size does not match encrypted metadata",
+            ));
+        }
+    }
     install_download(dest, &bytes)?;
     Ok(json!({"path":dest,"bytes":bytes.len()}))
 }
@@ -469,6 +516,9 @@ pub async fn rename(opened: &Opened, id: &str, file_id: &str, name: &str) -> Res
         ));
     }
     let content = replacement(&file, name)?;
+    room.sync_members()
+        .await
+        .context("cannot refresh vault membership before rename")?;
     opened.mark_backup()?;
     let event = room
         .send_raw("m.room.message", content)
@@ -491,9 +541,34 @@ async fn redact(room: &Room, event_id: &str) -> Result<()> {
     Ok(())
 }
 
+async fn require_own_redaction_permission(opened: &Opened, room: &Room) -> Result<()> {
+    let self_user = opened
+        .client
+        .user_id()
+        .ok_or_else(|| Error::new("Matrix user identity is unavailable"))?;
+    let power_levels = room
+        .power_levels()
+        .await
+        .context("cannot inspect vault power levels before deleting file")?;
+    if !power_levels.user_can_redact_own_event(self_user) {
+        return Err(Error::code(
+            "redaction permission is required to delete this file",
+            "M_FORBIDDEN",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn delete(opened: &Opened, id: &str, file_id: &str) -> Result<Value> {
     let room = vault::room(opened, id, false).await?;
     let file = find(&room, file_id).await?;
+    if Some(&file.sender) != opened.session.user_id.as_ref() {
+        return Err(Error::code(
+            "only the original uploader can delete this file",
+            "M_FORBIDDEN",
+        ));
+    }
+    require_own_redaction_permission(opened, &room).await?;
     media::delete(&opened.http, &opened.session, file.media()?).await?;
     let result: Result<()> = async {
         redact(&room, file_id).await?;
@@ -583,6 +658,9 @@ pub async fn cleanup(
             ));
         }
         to_redact.push(event_id);
+    }
+    if !to_redact.is_empty() {
+        require_own_redaction_permission(opened, &room).await?;
     }
     media::delete(&opened.http, &opened.session, media_id).await?;
     for event in to_redact {

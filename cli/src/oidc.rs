@@ -49,7 +49,7 @@ pub fn now() -> u64 {
         .as_secs()
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Authority {
     pub issuer: String,
     pub authorization_endpoint: String,
@@ -136,7 +136,12 @@ pub async fn discover(client: &Client, homeserver: &str, server_name: &str) -> R
     .chain(authority.revocation_endpoint.as_ref())
     .chain(authority.device_authorization_endpoint.as_ref())
     {
-        endpoint(value)?;
+        let ep = endpoint(value)?;
+        if ep.origin() != issuer_url.origin() {
+            return Err(Error::new(
+                "OIDC discovered endpoint origin does not match issuer origin",
+            ));
+        }
     }
     Ok(authority)
 }
@@ -340,7 +345,12 @@ pub async fn device_grant(client: &Client, s: &Session) -> Result<DeviceGrant> {
         .as_str()
         .or_else(|| data["verification_uri"].as_str())
         .ok_or_else(|| Error::new("OIDC device authorization lacks verification URL"))?;
-    endpoint(uri)?;
+    let verify_url = endpoint(uri)?;
+    if verify_url.origin() != endpoint(&s.authority.issuer)?.origin() {
+        return Err(Error::new(
+            "OIDC verification URL origin does not match issuer origin",
+        ));
+    }
     Ok(DeviceGrant {
         device_code: field("device_code")?,
         user_code: field("user_code")?,
@@ -503,11 +513,28 @@ pub(super) async fn login_with_opener(
                 let (mut stream, _) = listener.accept().await.context("OAuth callback failed")?;
                 let mut bytes = Vec::new();
                 let mut reader = BufReader::new((&mut stream).take(16384));
-                tokio::time::timeout(Duration::from_secs(5), reader.read_until(b'\n', &mut bytes)).await.context("OAuth callback timed out")?.context("cannot read OAuth callback")?;
+                let read = tokio::time::timeout(Duration::from_secs(5), reader.read_until(b'\n', &mut bytes)).await;
                 drop(reader);
-                let line = std::str::from_utf8(&bytes).context("invalid OAuth callback")?.lines().next().unwrap_or("");
-                let target = line.strip_prefix("GET ").and_then(|s| s.split_once(' ')).map(|(s, _)| s).unwrap_or("");
-                let url = Url::parse(&format!("http://127.0.0.1{target}")).context("invalid OAuth callback URL")?;
+                let Ok(Ok(n)) = read else {
+                    let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    continue;
+                };
+                if n == 0 {
+                    continue;
+                }
+                let Ok(request_text) = std::str::from_utf8(&bytes) else {
+                    let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    continue;
+                };
+                let line = request_text.lines().next().unwrap_or("");
+                let Some(target) = line.strip_prefix("GET ").and_then(|s| s.split_once(' ')).map(|(s, _)| s) else {
+                    let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    continue;
+                };
+                let Ok(url) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+                    let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    continue;
+                };
                 let fields: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
                 if url.path() != "/callback" || fields.get("state") != Some(&state) { let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await; continue; }
                 let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 33\r\nConnection: close\r\n\r\nYou can close this browser window.").await;
