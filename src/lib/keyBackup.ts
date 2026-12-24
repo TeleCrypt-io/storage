@@ -60,7 +60,7 @@ function persistTargets(storage: TeleCryptIOStorage, value: PendingBackup, targe
   if (settled) {
     const client = storage.getClient();
     const account = { homeserver: client.getHomeserverUrl(), userId: client.getUserId()! };
-    for (const target of targets) if (target.mediaId && target.listingEventId) {
+    for (const target of targets) if (target.mediaId && target.fileId) {
       clearPendingUpload(account, { treeId: target.treeId, mediaId: target.mediaId, fileId: target.fileId });
     }
   }

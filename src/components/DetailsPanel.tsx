@@ -2,7 +2,7 @@ import { observeStorage } from "../lib/observeStorage";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useStorage } from "../context/StorageContext";
 import * as core from "../lib/core";
-import type { FileDetails, FolderDetails, VaultDetails } from "../lib/core";
+import type { FileDetails, VaultDetails } from "../lib/core";
 import { MembersPanel } from "./MembersPanel";
 import { withAccountSignal } from "../lib/accountOperation";
 import { formatOperationError } from "../lib/formatOperationError";
@@ -23,62 +23,49 @@ function formatDate(iso: string | null): string {
   }
 }
 
-export type Selection =
-  | { kind: "file"; id: string; treeId: string }
-  | { kind: "folder"; id: string; treeId: string }
-  | null;
+export type Selection = { kind: "file"; id: string; treeId: string } | null;
 
 export function DetailsPanel({
   treeId,
-  isVaultRoot,
   selection,
 }: {
   treeId: string;
-  isVaultRoot: boolean;
   selection: Selection;
 }) {
   const { storage, accountSignal } = useStorage();
   const [fileDetails, setFileDetails] = useState<FileDetails | null>(null);
-  const [treeDetails, setTreeDetails] = useState<(VaultDetails | FolderDetails) | null>(null);
+  const [vaultDetails, setVaultDetails] = useState<VaultDetails | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const activeSelection = selection && selection.treeId === treeId ? selection : null;
-  const selectionKey = activeSelection
-    ? `${activeSelection.kind}:${activeSelection.id}:${activeSelection.treeId}`
-    : "none";
+  const selectionKey = activeSelection ? `file:${activeSelection.id}:${activeSelection.treeId}` : "none";
   const identityRef = useRef<{
     storage: typeof storage;
     treeId: string;
-    isVaultRoot: boolean;
     selectionKey: string;
-  }>({ storage: null, treeId: "", isVaultRoot: false, selectionKey: "" });
+  }>({ storage: null, treeId: "", selectionKey: "" });
   const identityGenerationRef = useRef(0);
   const refreshRequestRef = useRef(0);
-  // Keep identity current during render so callbacks cannot observe a prior selection between
-  // render and effect cleanup.
   // oxlint-disable-next-line react/refs
-  identityRef.current = { storage, treeId, isVaultRoot, selectionKey };
+  identityRef.current = { storage, treeId, selectionKey };
 
-  // Clear detail state before the next identity's asynchronous request completes.
   // oxlint-disable react/set-state-in-effect
   useEffect(() => {
-    identityRef.current = { storage, treeId, isVaultRoot, selectionKey };
+    identityRef.current = { storage, treeId, selectionKey };
     identityGenerationRef.current += 1;
     refreshRequestRef.current += 1;
     setFileDetails(null);
-    setTreeDetails(null);
+    setVaultDetails(null);
     setError(null);
     setLoading(Boolean(storage));
     return () => {
       identityGenerationRef.current += 1;
       refreshRequestRef.current += 1;
     };
-  }, [storage, treeId, isVaultRoot, selectionKey]);
+  }, [storage, treeId, selectionKey]);
   // oxlint-enable react/set-state-in-effect
 
-  const targetTreeId = activeSelection?.treeId ?? treeId;
   const showingFile = activeSelection?.kind === "file";
-  const showingSubfolder = activeSelection?.kind === "folder" && activeSelection.id !== treeId;
 
   const refresh = useCallback(async () => {
     if (!storage) return;
@@ -90,61 +77,37 @@ export function DetailsPanel({
       request === refreshRequestRef.current &&
       identityRef.current.storage === storage &&
       identityRef.current.treeId === treeId &&
-      identityRef.current.isVaultRoot === isVaultRoot &&
       identityRef.current.selectionKey === selectionKey;
     if (!isCurrent()) return;
     setLoading(true);
     try {
-      if (showingFile && activeSelection?.kind === "file") {
+      if (showingFile && activeSelection) {
         const details = await withAccountSignal(accountSignal, () =>
-          core.getFileDetails(storage, targetTreeId, activeSelection.id, {
+          core.getFileDetails(storage, treeId, activeSelection.id, {
             signal: accountSignal ?? undefined,
           }),
         );
         if (!isCurrent()) return;
         setFileDetails(details);
-        setTreeDetails(null);
+        setVaultDetails(null);
       } else {
-        let details: VaultDetails | FolderDetails;
-        if (showingSubfolder && activeSelection?.kind === "folder") {
-          details = await withAccountSignal(accountSignal, () =>
-            core.getFolderDetails(storage, activeSelection.id, {
-              signal: accountSignal ?? undefined,
-            }),
-          );
-        } else if (isVaultRoot) {
-          details = await withAccountSignal(accountSignal, () =>
-            core.getVaultDetails(storage, treeId, { signal: accountSignal ?? undefined }),
-          );
-        } else {
-          details = await withAccountSignal(accountSignal, () =>
-            core.getFolderDetails(storage, treeId, { signal: accountSignal ?? undefined }),
-          );
-        }
+        const details = await withAccountSignal(accountSignal, () =>
+          core.getVaultDetails(storage, treeId, { signal: accountSignal ?? undefined }),
+        );
         if (!isCurrent()) return;
-        setTreeDetails(details);
+        setVaultDetails(details);
         setFileDetails(null);
       }
       if (isCurrent()) setError(null);
     } catch (err) {
       if (!isCurrent()) return;
       setFileDetails(null);
-      setTreeDetails(null);
+      setVaultDetails(null);
       setError(formatOperationError(err));
     } finally {
       if (isCurrent()) setLoading(false);
     }
-  }, [
-    storage,
-    treeId,
-    isVaultRoot,
-    targetTreeId,
-    activeSelection,
-    selectionKey,
-    showingFile,
-    showingSubfolder,
-    accountSignal,
-  ]);
+  }, [storage, treeId, activeSelection, selectionKey, showingFile, accountSignal]);
 
   useEffect(() => observeStorage(storage, refresh, treeId), [storage, refresh, treeId]);
 
@@ -157,7 +120,7 @@ export function DetailsPanel({
             {error}
           </p>
         )}
-        {loading && !fileDetails && !treeDetails ? (
+        {loading && !fileDetails && !vaultDetails ? (
           <p className="muted">Loading…</p>
         ) : showingFile && fileDetails ? (
           <dl className="details-list">
@@ -182,23 +145,23 @@ export function DetailsPanel({
               <dd>{formatDate(fileDetails.updatedAt)}</dd>
             </div>
           </dl>
-        ) : treeDetails ? (
+        ) : vaultDetails ? (
           <dl className="details-list">
             <div>
               <dt>Name</dt>
-              <dd>{treeDetails.name}</dd>
+              <dd>{vaultDetails.name}</dd>
             </div>
             <div>
               <dt>ID</dt>
-              <dd className="muted details-id">{treeDetails.id}</dd>
+              <dd className="muted details-id">{vaultDetails.id}</dd>
             </div>
             <div>
               <dt>Created</dt>
-              <dd>{formatDate(treeDetails.createdAt)}</dd>
+              <dd>{formatDate(vaultDetails.createdAt)}</dd>
             </div>
             <div>
               <dt>Members</dt>
-              <dd>{treeDetails.memberCount ?? "—"}</dd>
+              <dd>{vaultDetails.memberCount ?? "—"}</dd>
             </div>
           </dl>
         ) : (
@@ -206,11 +169,9 @@ export function DetailsPanel({
         )}
       </section>
 
-      {isVaultRoot && (
-        <section className="access-section">
-          <MembersPanel vaultId={treeId} />
-        </section>
-      )}
+      <section className="access-section">
+        <MembersPanel vaultId={treeId} />
+      </section>
     </aside>
   );
 }

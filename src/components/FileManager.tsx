@@ -2,7 +2,7 @@ import { observeStorage } from "../lib/observeStorage";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useStorage } from "../context/StorageContext";
 import * as core from "../lib/core";
-import type { FolderInfo, TreeActionCapabilities, VaultInfo } from "../lib/core";
+import type { TreeActionCapabilities, VaultInfo } from "../lib/core";
 import { formatOperationError } from "../lib/formatOperationError";
 import { withAccountSignal } from "../lib/accountOperation";
 import {
@@ -41,7 +41,6 @@ export function FileManager() {
   const [cleanupBusy, setCleanupBusy] = useState(false);
   const cleanupInflightRef = useRef(false);
   const [rootVault, setRootVault] = useState<VaultInfo | null>(null);
-  const [folderPath, setFolderPath] = useState<FolderInfo[]>([]);
   const [sidebarRenaming, setSidebarRenaming] = useState<{ id: string; name: string } | null>(
     null,
   );
@@ -51,20 +50,13 @@ export function FileManager() {
   const refreshRequestRef = useRef(0);
   const navigationGenerationRef = useRef(0);
   const mutationInflightRef = useRef(false);
-  const treeCreationCountRef = useRef(0);
   const rootVaultRef = useRef<VaultInfo | null>(null);
-  // Keep confirmed local selection if its first refresh fails. A successful
-  // listing is authoritative even when another client has already deleted it.
   const pendingVaultIdsRef = useRef(new Set<string>());
-  // Keep identity and root selection current during render so callbacks cannot observe a prior
-  // account between render and effect cleanup.
   // oxlint-disable-next-line react/refs
   storageRef.current = storage;
   // oxlint-disable-next-line react/refs
   rootVaultRef.current = rootVault;
 
-  // Clear account-specific navigation state before the next identity's asynchronous refresh
-  // completes.
   // oxlint-disable react/set-state-in-effect
   useEffect(() => {
     storageRef.current = storage;
@@ -78,7 +70,6 @@ export function FileManager() {
     setVaultActions({});
     setInvites(null);
     setRootVault(null);
-    setFolderPath([]);
     setSelection(null);
     setSidebarRenaming(null);
     setError(null);
@@ -90,7 +81,6 @@ export function FileManager() {
   }, [storage]);
   // oxlint-enable react/set-state-in-effect
 
-  // Cleanup receipts contain only remote identifiers and survive reload, logout, and tab closure.
   // oxlint-disable react/set-state-in-effect
   useEffect(() => {
     setPendingUploads([]);
@@ -109,7 +99,9 @@ export function FileManager() {
   function handlePartialUpload(expectedStorage: core.TeleCryptIOStorage, failure: core.MutationPartialError) {
     if (!session) return false;
     const isCurrent = storageRef.current === expectedStorage && !accountSignal?.aborted;
-    const { mediaId, fileId } = failure instanceof core.UploadPartialError ? failure.uploadReceipt : { mediaId: failure.completedIds[0], fileId: failure.completedIds[1] };
+    const { mediaId, fileId } = failure instanceof core.UploadPartialError
+      ? failure.uploadReceipt
+      : { mediaId: failure.completedIds[0], fileId: failure.completedIds[1] };
     if (failure instanceof core.UploadPartialError && failure.outcome !== "incomplete") {
       if (isCurrent) setCleanupError(formatOperationError(failure));
       return true;
@@ -140,7 +132,6 @@ export function FileManager() {
         expectedStorage, target.treeId, target.mediaId, target.fileId,
         { signal: accountSignal ?? undefined },
       ));
-      // Persist confirmed cleanup even if the user navigated while the request was in flight.
       clearPendingUpload(session, target);
       if (isCurrentStorage(expectedStorage, generation)) {
         setPendingUploads((current) => current.filter((item) => !samePendingUpload(item, target)));
@@ -169,22 +160,19 @@ export function FileManager() {
   }
 
   const clearSelectedRoot = useCallback(() => {
-    // A background refresh is not user navigation. Keep it from cancelling
-    // an in-flight create that should select its newly created vault.
     rootVaultRef.current = null;
     setRootVault(null);
-    setFolderPath([]);
     setSelection(null);
     setSidebarRenaming(null);
   }, []);
 
   const refreshVaults = useCallback(async () => {
-    if (!storage || treeCreationCountRef.current > 0) return;
+    if (!storage) return;
     const expectedStorage = storage;
     const generation = storageGenerationRef.current;
     const request = ++refreshRequestRef.current;
     try {
-      const [result, pending] = await Promise.all([
+      const [refreshedVaults, pending] = await Promise.all([
         withAccountSignal(accountSignal, () =>
           core.listVaults(expectedStorage, { signal: accountSignal ?? undefined }),
         ),
@@ -193,32 +181,19 @@ export function FileManager() {
         ),
       ]);
       if (!isCurrentStorage(expectedStorage, generation, request)) return;
-      // The request generation excludes pre-mutation reads. This successful
-      // result owns subsequent names and membership, including remote deletions.
-      const refreshedVaults = result;
-      const actionEntries = await Promise.all(refreshedVaults.map(async (vault) => {
+      const nextActions: Record<string, TreeActionCapabilities> = {};
+      let capabilityFailure: unknown;
+      for (const vault of refreshedVaults) {
         try {
-          return {
-            vaultId: vault.id,
-            capabilities: await core.getTreeActionCapabilities(expectedStorage, vault.id, {
-              signal: accountSignal ?? undefined,
-            }),
-          };
-        } catch (error) {
-          return { vaultId: vault.id, capabilities: null, error };
+          nextActions[vault.id] = core.getTreeActionCapabilities(expectedStorage, vault.id);
+        } catch (err) {
+          capabilityFailure ??= err;
         }
-      }));
-      if (!isCurrentStorage(expectedStorage, generation, request)) return;
-      const nextActions = Object.fromEntries(
-        actionEntries
-          .filter((entry): entry is typeof entry & { capabilities: TreeActionCapabilities } => entry.capabilities !== null)
-          .map(({ vaultId, capabilities }) => [vaultId, capabilities]),
-      );
+      }
       pendingVaultIdsRef.current.clear();
       setVaults(refreshedVaults);
       setVaultActions(nextActions);
       setInvites(pending);
-      const capabilityFailure = actionEntries.find((entry) => entry.capabilities === null)?.error;
       setRefreshError(capabilityFailure ? formatOperationError(capabilityFailure) : null);
       const selectedRoot = rootVaultRef.current;
       const refreshedRoot = selectedRoot && refreshedVaults.find((vault) => vault.id === selectedRoot.id);
@@ -242,64 +217,17 @@ export function FileManager() {
         setRefreshError(formatOperationError(err));
       }
     }
-  // isCurrentStorage is intentionally a render-local identity guard.
   // oxlint-disable-next-line react-hooks/exhaustive-deps
   }, [accountSignal, clearSelectedRoot, storage]);
 
-  const handleTreeCreationStateChange = useCallback((creating: boolean) => {
-    if (creating) {
-      treeCreationCountRef.current += 1;
-      if (treeCreationCountRef.current === 1) refreshRequestRef.current += 1;
-      return;
-    }
-    if (treeCreationCountRef.current === 0) return;
-    treeCreationCountRef.current -= 1;
-    if (treeCreationCountRef.current === 0) void refreshVaults();
-  }, [refreshVaults]);
-
   useEffect(() => observeStorage(storage, async () => {
-    if (!mutationInflightRef.current && treeCreationCountRef.current === 0) await refreshVaults();
+    if (!mutationInflightRef.current) await refreshVaults();
   }), [storage, refreshVaults]);
-
-  const currentFolder = folderPath[folderPath.length - 1];
-  const currentTree = currentFolder ?? rootVault;
-
-  const breadcrumb: Array<VaultInfo | FolderInfo> = rootVault
-    ? [rootVault, ...folderPath.slice(0, -1)]
-    : [];
 
   function selectRoot(vault: VaultInfo) {
     navigationGenerationRef.current += 1;
     rootVaultRef.current = vault;
     setRootVault(vault);
-    setFolderPath([]);
-    setSelection(null);
-  }
-
-  function openSubfolder(sub: FolderInfo) {
-    navigationGenerationRef.current += 1;
-    setFolderPath((prev) => [...prev, sub]);
-    setSelection(null);
-  }
-
-  function navigateBreadcrumb(index: number) {
-    navigationGenerationRef.current += 1;
-    if (index === 0) {
-      setFolderPath([]);
-    } else {
-      setFolderPath((prev) => prev.slice(0, index));
-    }
-    setSelection(null);
-  }
-
-  function handleNavUp() {
-    navigationGenerationRef.current += 1;
-    if (folderPath.length > 0) {
-      setFolderPath((prev) => prev.slice(0, -1));
-    } else {
-      rootVaultRef.current = null;
-      setRootVault(null);
-    }
     setSelection(null);
   }
 
@@ -309,19 +237,6 @@ export function FileManager() {
       setRootVault((current) => (current?.id === vaultId ? { ...current, name } : current));
     }
     void refreshVaults();
-  }
-
-  function handleFolderRenamed(folderId: string, name: string) {
-    setFolderPath((prev) =>
-      prev.map((folder) => (folder.id === folderId ? { ...folder, name } : folder)),
-    );
-  }
-
-  function handleFolderDeleted(folderId: string) {
-    navigationGenerationRef.current += 1;
-    const index = folderPath.findIndex((folder) => folder.id === folderId);
-    if (index >= 0) setFolderPath((prev) => prev.slice(0, index));
-    setSelection(null);
   }
 
   async function handleNewVault() {
@@ -401,7 +316,7 @@ export function FileManager() {
       !isCurrentStorage(expectedStorage, generation) ||
       mutationInflightRef.current
     ) return;
-    if (!confirm(`Delete empty vault "${vault.name}"? Delete its files and child folders first.`)) return;
+    if (!confirm(`Delete empty vault "${vault.name}"? Delete its files first.`)) return;
     mutationInflightRef.current = true;
     setBusy(true);
     setError(null);
@@ -409,14 +324,11 @@ export function FileManager() {
       await withAccountSignal(accountSignal, () =>
         core.deleteVault(expectedStorage, vault.id, { signal: accountSignal ?? undefined }),
       );
-      // A successful delete changes the SDK's ownership projection immediately. Refresh based on
-      // the confirmed mutation result, not on the post-delete owner snapshot.
       if (!isCurrentStorage(expectedStorage, generation)) return;
       pendingVaultIdsRef.current.delete(vault.id);
       if (rootVaultRef.current?.id === vault.id) {
         rootVaultRef.current = null;
         setRootVault(null);
-        setFolderPath([]);
         setSelection(null);
       }
       await refreshVaults();
@@ -574,30 +486,34 @@ export function FileManager() {
                 )}
                 {sidebarRenaming?.id !== vault.id && (vaultActions[vault.id]?.renameTree || vaultActions[vault.id]?.deleteTree) && (
                   <div className="vault-actions">
-                    {vaultActions[vault.id]?.renameTree && <button
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={busy}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setSidebarRenaming({ id: vault.id, name: vault.name });
-                      }}
-                      data-testid="rename-vault"
-                    >
-                      Rename
-                    </button>}
-                    {vaultActions[vault.id]?.deleteTree && <button
-                      type="button"
-                      className="btn btn-sm btn-danger"
-                      disabled={busy}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void handleDeleteVault(vault);
-                      }}
-                      data-testid="delete-vault"
-                    >
-                      Delete
-                    </button>}
+                    {vaultActions[vault.id]?.renameTree && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={busy}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSidebarRenaming({ id: vault.id, name: vault.name });
+                        }}
+                        data-testid="rename-vault"
+                      >
+                        Rename
+                      </button>
+                    )}
+                    {vaultActions[vault.id]?.deleteTree && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        disabled={busy}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleDeleteVault(vault);
+                        }}
+                        data-testid="delete-vault"
+                      >
+                        Delete
+                      </button>
+                    )}
                   </div>
                 )}
               </li>
@@ -614,7 +530,12 @@ export function FileManager() {
                 <>
                   An upload did not finish. Remove its stored data before retrying.
                   {" "}
-                  <button className="btn btn-sm" disabled={cleanupBusy} onClick={() => void handleCleanupUpload(target)} data-testid="cleanup-upload">
+                  <button
+                    className="btn btn-sm"
+                    disabled={cleanupBusy}
+                    onClick={() => void handleCleanupUpload(target)}
+                    data-testid="cleanup-upload"
+                  >
                     Clean up upload
                   </button>
                 </>
@@ -623,21 +544,14 @@ export function FileManager() {
             {cleanupError && <p data-testid="upload-cleanup-error">{cleanupError}</p>}
           </div>
         )}
-        {!currentTree ? (
+        {!rootVault ? (
           <div className="empty-panel muted" data-testid="select-vault-prompt">
             Select or create a vault to browse files.
           </div>
         ) : (
           <VaultContents
-            treeId={currentTree.id}
-            breadcrumb={[...breadcrumb, ...(currentFolder ? [currentFolder] : [])]}
-            isVaultRoot={folderPath.length === 0}
-            onNavigate={navigateBreadcrumb}
-            onNavUp={handleNavUp}
-            onOpenSubfolder={openSubfolder}
-            onFolderRenamed={handleFolderRenamed}
-            onFolderDeleted={handleFolderDeleted}
-            onTreeCreationStateChange={handleTreeCreationStateChange}
+            vault={rootVault}
+            onNavUp={clearSelectedRoot}
             onPartialUpload={handlePartialUpload}
             selection={selection}
             onSelect={setSelection}
@@ -645,12 +559,8 @@ export function FileManager() {
         )}
       </section>
 
-      {currentTree && (
-        <DetailsPanel
-          treeId={currentTree.id}
-          isVaultRoot={folderPath.length === 0}
-          selection={selection}
-        />
+      {rootVault && (
+        <DetailsPanel treeId={rootVault.id} selection={selection} />
       )}
     </div>
   );

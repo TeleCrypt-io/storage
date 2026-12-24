@@ -86,13 +86,11 @@ export function MembersPanel({ vaultId }: { vaultId: string }) {
       let nextActions: Record<string, MemberActionCapabilities> = {};
       let capabilityError: unknown;
       try {
-        nextActions = await withAccountSignal(accountSignal, () =>
-          core.getMemberActionCapabilities(
-            storage,
-            vaultId,
-            nextMembers.map((member) => member.userId),
-            { signal: accountSignal ?? undefined },
-          ),
+        nextActions = Object.fromEntries(
+          nextMembers.map((member) => [
+            member.userId,
+            core.getMemberActionCapabilities(storage, vaultId, member.userId),
+          ]),
         );
       } catch (error) {
         capabilityError = error;
@@ -118,16 +116,12 @@ export function MembersPanel({ vaultId }: { vaultId: string }) {
     if (!storage || !targetUserId || !isCanonicalMemberId(targetUserId)) return;
     let stopped = false;
     const timer = setTimeout(() => {
-      void withAccountSignal(accountSignal, () => core.getMemberActionCapabilities(
-        storage,
-        vaultId,
-        [targetUserId],
-        { signal: accountSignal ?? undefined },
-      )).then((capabilities) => {
-        if (!stopped) setShareCapabilities(capabilities[targetUserId] ?? null);
-      }, (error: unknown) => {
+      try {
+        const capabilities = core.getMemberActionCapabilities(storage, vaultId, targetUserId);
+        if (!stopped) setShareCapabilities(capabilities);
+      } catch (error: unknown) {
         if (!stopped) setRefreshError(formatOperationError(error));
-      });
+      }
     }, 250);
     return () => {
       stopped = true;

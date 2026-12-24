@@ -12,12 +12,9 @@ permissions:
   contents: read
 
 jobs:
-  check:
+  web:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    strategy:
-      matrix:
-        package: [., cli]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -26,20 +23,32 @@ jobs:
         with:
           node-version-file: .node-version
           package-manager-cache: false
-      - name: Install the pinned toolchain and dependencies
-        working-directory: ${{ matrix.package }}
+      - name: Install pinned npm and dependencies
         run: |
           npm install --global "$(node -p 'require("./package.json").packageManager')"
           npm ci --ignore-scripts --no-fund --no-audit
-      - name: Lint, test, and build
-        working-directory: ${{ matrix.package }}
-        env:
-          PACKAGE: ${{ matrix.package }}
+      - name: Lint, test, and build Storage Web
         run: |
           npm run lint
-          if [ "$PACKAGE" = cli ]; then npm run test:unit; else npm test; fi
+          npm test
           npm run build
-      - name: Check release and deployment behavior
-        if: matrix.package == '.'
-        run: |
           bash scripts/test-storage-deployment.sh
+
+  cli:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustup override set 1.100.1
+      - name: Format, lint, and test Rust CLI
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo fmt --manifest-path cli/Cargo.toml --check
+          cargo clippy --manifest-path cli/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --manifest-path cli/Cargo.toml --locked

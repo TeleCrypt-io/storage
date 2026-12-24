@@ -4,12 +4,18 @@ import { getVaultOwnership } from "./core";
 describe("ownership boundary", () => {
   it("preserves an ownership-read failure as unknown", () => {
     const failure = new Error("permissions unavailable");
+    const room = {
+      currentState: {
+        getStateEvents: () => ({ getContent: () => ({}) }),
+        getMember: () => { throw failure; },
+      },
+    };
     const storage = {
       getClient: () => ({
         getUserId: () => "@alice:localhost",
-        getRoom: () => ({ currentState: { getMember: () => { throw failure; } } }),
+        getRoom: () => room,
       }),
-      getTree: () => ({ getPermissions: () => { throw failure; } }),
+      getVaultRoom: () => room,
     };
 
     expect(getVaultOwnership(storage as never, "!vault:localhost")).toEqual({
@@ -19,12 +25,18 @@ describe("ownership boundary", () => {
   });
 
   it("distinguishes a known non-owner from unavailable storage", () => {
+    const room = {
+      currentState: {
+        getStateEvents: () => ({ getContent: () => ({ events_default: 50 }) }),
+        getMember: () => ({ powerLevel: 0 }),
+      },
+    };
     const storage = {
       getClient: () => ({
         getUserId: () => "@alice:localhost",
-        getRoom: () => ({ currentState: { getMember: () => ({ powerLevel: 0 }) } }),
+        getRoom: () => room,
       }),
-      getTree: () => ({ getPermissions: () => "viewer" }),
+      getVaultRoom: () => room,
     };
 
     expect(getVaultOwnership(storage as never, "!vault:localhost")).toEqual({ status: "not-owner" });
@@ -32,12 +44,18 @@ describe("ownership boundary", () => {
   });
 
   it("reports the native v12 creator power as Owner", () => {
+    const room = {
+      currentState: {
+        getStateEvents: () => ({ getContent: () => ({ events_default: 50 }) }),
+        getMember: () => ({ powerLevel: Number.POSITIVE_INFINITY }),
+      },
+    };
     const storage = {
       getClient: () => ({
         getUserId: () => "@alice:localhost",
-        getRoom: () => ({ currentState: { getMember: () => ({ powerLevel: Number.POSITIVE_INFINITY }) } }),
+        getRoom: () => room,
       }),
-      getTree: () => ({ getPermissions: () => "viewer" }),
+      getVaultRoom: () => room,
     };
 
     expect(getVaultOwnership(storage as never, "!vault:localhost")).toEqual({ status: "owner" });

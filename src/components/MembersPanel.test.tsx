@@ -54,9 +54,7 @@ beforeEach(() => {
     createdAt: null,
     memberCount: 0,
   });
-  vi.mocked(core.getMemberActionCapabilities).mockImplementation(async (_storage, _vaultId, userIds) =>
-    Object.fromEntries(userIds.map((userId) => [userId, ALL_MEMBER_ACTIONS])),
-  );
+  vi.mocked(core.getMemberActionCapabilities).mockReturnValue(ALL_MEMBER_ACTIONS);
   useStorageMock.mockReturnValue({
     storage: fakeStorage(),
     session: { userId: "@alice:localhost:8008" },
@@ -172,12 +170,10 @@ describe("MembersPanel access state", () => {
     vi.mocked(core.listMembers).mockResolvedValue([
       { userId: memberId, role: "viewer", membership: "join" },
     ]);
-    vi.mocked(core.getMemberActionCapabilities).mockResolvedValue({
-      [memberId]: {
-        canShare: { viewer: false, editor: false, owner: false },
-        canChangeRole: { viewer: false, editor: false, owner: false },
-        canUnshare: false,
-      },
+    vi.mocked(core.getMemberActionCapabilities).mockReturnValue({
+      canShare: { viewer: false, editor: false, owner: false },
+      canChangeRole: { viewer: false, editor: false, owner: false },
+      canUnshare: false,
     });
     const user = userEvent.setup();
     render(<MembersPanel vaultId="!vault:localhost" />);

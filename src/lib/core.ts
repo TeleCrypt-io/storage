@@ -12,9 +12,7 @@ import { backedUp, forgetDeletedBackup } from "./keyBackup";
 export * from "@telecrypt-io/storage";
 
 export const createVault = backedUp(sdk.createVault, "vault creation");
-export const createSubfolder = backedUp(sdk.createSubfolder, "folder creation");
 export const renameVault = backedUp(sdk.renameVault, "vault rename");
-export const renameFolder = backedUp(sdk.renameFolder, "folder rename");
 export const uploadFile = backedUp(sdk.uploadFile, "file upload", (args) => args[0]);
 export const renameFile = backedUp(sdk.renameFile, "file rename", (args) => args[0]);
 
@@ -26,12 +24,6 @@ export async function deleteFile(...args: Parameters<typeof sdk.deleteFile>) {
 
 export async function deleteVault(...args: Parameters<typeof sdk.deleteVault>) {
   const result = await sdk.deleteVault(...args);
-  forgetDeletedBackup(args[0], args[1]);
-  return result;
-}
-
-export async function deleteFolder(...args: Parameters<typeof sdk.deleteFolder>) {
-  const result = await sdk.deleteFolder(...args);
   forgetDeletedBackup(args[0], args[1]);
   return result;
 }

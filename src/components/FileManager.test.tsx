@@ -23,10 +23,7 @@ vi.mock("../lib/core", async () => {
     getTreeActionCapabilities: vi.fn(),
     createVault: vi.fn(),
     listFiles: vi.fn(),
-    listSubfolders: vi.fn(),
-    createSubfolder: vi.fn(),
     getVaultDetails: vi.fn(),
-    getFolderDetails: vi.fn(),
     listMembers: vi.fn(),
     renameVault: vi.fn(),
     deleteVault: vi.fn(),
@@ -39,7 +36,6 @@ const ALL_TREE_ACTIONS: core.TreeActionCapabilities = {
   renameTree: true,
   uploadFile: true,
   renameFile: true,
-  createSubfolder: true,
   deleteTree: true,
   inviteMembers: true,
 };
@@ -79,9 +75,8 @@ beforeEach(() => {
   vi.mocked(core.listPendingInvites).mockResolvedValue([]);
   vi.mocked(core.getVaultOwnership).mockReturnValue({ status: "owner" });
   vi.mocked(core.getMyVaultRole).mockReturnValue("owner");
-  vi.mocked(core.getTreeActionCapabilities).mockResolvedValue(ALL_TREE_ACTIONS);
+  vi.mocked(core.getTreeActionCapabilities).mockReturnValue(ALL_TREE_ACTIONS);
   vi.mocked(core.listFiles).mockResolvedValue([]);
-  vi.mocked(core.listSubfolders).mockResolvedValue([]);
   vi.mocked(core.listMembers).mockResolvedValue([]);
 });
 
@@ -105,11 +100,10 @@ describe("FileManager refresh identity", () => {
 
   it("hides vault mutations when refreshed native capabilities deny them", async () => {
     vi.mocked(core.listVaults).mockResolvedValue([{ id: "!vault:localhost", name: "Shared" }]);
-    vi.mocked(core.getTreeActionCapabilities).mockResolvedValue({
+    vi.mocked(core.getTreeActionCapabilities).mockReturnValue({
       renameTree: false,
       uploadFile: true,
       renameFile: true,
-      createSubfolder: true,
       deleteTree: false,
       inviteMembers: false,
     });
@@ -370,59 +364,6 @@ describe("FileManager refresh identity", () => {
     expect(screen.getByTestId("select-vault-prompt")).toBeInTheDocument();
   });
 
-  it("pauses top-level refresh during folder creation and resumes it afterward", async () => {
-    vi.useFakeTimers();
-    const storage = fakeStorage("shared");
-    const vault = { id: "!vault:localhost", name: "Shared" };
-    const creation = deferred<{ id: string; name: string }>();
-    const laterRefreshFailure = new Error("later vault refresh failed");
-    let refreshCount = 0;
-    vi.mocked(core.listVaults).mockImplementation(async () => {
-      refreshCount += 1;
-      if (refreshCount === 3) throw laterRefreshFailure;
-      return [vault];
-    });
-    vi.mocked(core.createSubfolder).mockReturnValue(creation.promise as never);
-    useStorageMock.mockReturnValue({ storage } as never);
-    render(<FileManager />);
-    await flush();
-
-    fireEvent.click(screen.getByRole("button", { name: "Shared" }));
-    await act(async () => {
-      for (let index = 0; index < 12; index += 1) await Promise.resolve();
-    });
-    fireEvent.click(screen.getByTestId("create-subfolder"));
-    await flush();
-    expect(core.createSubfolder).toHaveBeenCalled();
-    expect(refreshCount).toBe(1);
-
-    await act(async () => {
-      matrixEvents.emit("sync", "SYNCING");
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(refreshCount).toBe(1);
-    expect(screen.queryByTestId("vault-list-error")).not.toBeInTheDocument();
-
-    await act(async () => {
-      creation.resolve({ id: "!folder:localhost", name: "Untitled folder" });
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(refreshCount).toBe(2);
-    expect(screen.queryByTestId("vault-list-error")).not.toBeInTheDocument();
-
-    await act(async () => {
-      matrixEvents.emit("sync", "SYNCING");
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(refreshCount).toBe(3);
-    expect(screen.getByTestId("vault-list-error")).toHaveTextContent(laterRefreshFailure.message);
-  });
-
   it("does not auto-navigate after a pending vault creation if the user navigated away", async () => {
     const storage = fakeStorage("shared");
     const creation = deferred<{ id: string; name: string }>();
@@ -656,9 +597,8 @@ describe("FileManager refresh identity", () => {
     };
     const vault = { id: "!vault:localhost", name: "Vault" };
     vi.mocked(core.listVaults).mockResolvedValue([vault]);
-    vi.mocked(core.listSubfolders).mockResolvedValue([{ id: "!child:localhost", name: "nested" }]);
     vi.mocked(core.getVaultDetails).mockResolvedValue({ ...vault, createdAt: null, memberCount: 1 });
-    const failure = Object.assign(new core.MutationPartialError("file upload", ["mxc://localhost/media", "$attachment:localhost"]), { treeId: "!child:localhost" });
+    const failure = Object.assign(new core.MutationPartialError("file upload", ["mxc://localhost/media", "$attachment:localhost"]), { treeId: "!vault:localhost" });
     vi.mocked(core.uploadFile).mockRejectedValueOnce(failure);
     vi.mocked(core.cleanupFileUpload).mockRejectedValueOnce(new Error("Cleanup unavailable")).mockResolvedValue(undefined);
     useStorageMock.mockReturnValue({ storage, session } as never);
@@ -669,7 +609,7 @@ describe("FileManager refresh identity", () => {
     Object.defineProperty(file, "webkitRelativePath", { value: "nested/data.txt" });
     await user.upload(screen.getByTestId("folder-input"), file);
     expect(await screen.findByTestId("cleanup-upload")).toBeEnabled();
-    const receipt = { treeId: "!child:localhost", mediaId: "mxc://localhost/media", fileId: "$attachment:localhost" };
+    const receipt = { treeId: "!vault:localhost", mediaId: "mxc://localhost/media", fileId: "$attachment:localhost" };
     expect(loadPendingUploads(session)).toEqual([receipt]);
     await user.click(screen.getByTestId("nav-up"));
     expect(screen.getByTestId("cleanup-upload")).toBeInTheDocument();

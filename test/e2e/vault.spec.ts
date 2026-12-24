@@ -42,24 +42,7 @@ test("rename and delete a vault from the sidebar", async ({ page }) => {
   await expect(page.getByTestId("select-vault-prompt")).toBeVisible({ timeout: 20_000 });
 });
 
-test("vault view creates an untitled subfolder with inline rename", async ({ page }) => {
-  const user = await registerE2eUser("e2e_new_subfolder");
-  await loginViaUI(page, user);
-  await createVault(page, "Workspace");
-  await openVaultByName(page, "Workspace");
-
-  await page.getByTestId("create-subfolder").click();
-  const renameInput = page.getByTestId("rename-input");
-  await expect(renameInput).toBeVisible({ timeout: 20000 });
-  await renameInput.fill("Notes");
-  await renameInput.press("Enter");
-
-  await expect(page.locator('[data-testid="subfolder-item"]', { hasText: "Notes" })).toBeVisible({
-    timeout: 20000,
-  });
-});
-
-test("upload folder with nested tree", async ({ page }) => {
+test("upload folder with nested logical paths inside a single-room vault", async ({ page }) => {
   const user = await registerE2eUser("e2e_upload_folder");
   await loginViaUI(page, user);
   await createVault(page, "TreeVault");
@@ -75,11 +58,11 @@ test("upload folder with nested tree", async ({ page }) => {
     await page.getByTestId("folder-input").setInputFiles(rootDir);
     await expect(page.getByTestId("upload-folder-button")).toBeEnabled({ timeout: 60000 });
 
-    await page.locator('[data-testid="subfolder-item"]', { hasText: "root" }).locator(".row-name-btn").click();
+    await page.locator('[data-testid="path-folder-item"]', { hasText: "root" }).locator(".row-name-btn").click();
     await expect(page.locator('[data-testid="file-item"]', { hasText: "a.txt" })).toBeVisible({
       timeout: 20000,
     });
-    await page.locator('[data-testid="subfolder-item"]', { hasText: "sub" }).locator(".row-name-btn").click();
+    await page.locator('[data-testid="path-folder-item"]', { hasText: "sub" }).locator(".row-name-btn").click();
     await expect(page.locator('[data-testid="file-item"]', { hasText: "b.txt" })).toBeVisible({
       timeout: 20000,
     });

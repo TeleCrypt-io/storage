@@ -28,22 +28,17 @@ vi.mock("./lib/core", async () => {
     joinVault: vi.fn(),
     declineInvite: vi.fn(),
     listFiles: vi.fn(),
-    listSubfolders: vi.fn(),
-    createSubfolder: vi.fn(),
     uploadFile: vi.fn(),
     downloadFile: vi.fn(),
     renameFile: vi.fn(),
     renameVault: vi.fn(),
-    renameFolder: vi.fn(),
     deleteFile: vi.fn(),
     deleteVault: vi.fn(),
-    deleteFolder: vi.fn(),
     shareVault: vi.fn(),
     unshareVault: vi.fn(),
     listMembers: vi.fn(),
     getFileDetails: vi.fn(),
     getVaultDetails: vi.fn(),
-    getFolderDetails: vi.fn(),
   };
 });
 
@@ -172,7 +167,6 @@ async function openVault(
   name = "Docs",
   opts?: {
     files?: Array<{ id: string; name: string; ownerUserId?: string; canRename?: boolean; canDelete?: boolean }>;
-    subfolders?: Array<{ id: string; name: string }>;
     members?: Array<{ userId: string; role: string; membership: string }>;
     vaultDetailsError?: unknown;
   },
@@ -188,7 +182,6 @@ async function openVault(
       };
     }),
   );
-  vi.mocked(core.listSubfolders).mockImplementation(async () => opts?.subfolders ?? []);
   vi.mocked(core.listMembers).mockImplementation(async () => opts?.members ?? []);
   if (opts?.vaultDetailsError) {
     vi.mocked(core.getVaultDetails).mockRejectedValue(opts.vaultDetailsError);
@@ -216,17 +209,15 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(core.getVaultOwnership).mockReturnValue({ status: "owner" });
   vi.mocked(core.getMyVaultRole).mockReturnValue("owner");
-  vi.mocked(core.getTreeActionCapabilities).mockResolvedValue({
+  vi.mocked(core.getTreeActionCapabilities).mockReturnValue({
     renameTree: true, uploadFile: true, renameFile: true,
-    createSubfolder: true, deleteTree: true, inviteMembers: true,
+    deleteTree: true, inviteMembers: true,
   });
-  vi.mocked(core.getMemberActionCapabilities).mockImplementation(async (_storage, _vaultId, userIds) =>
-    Object.fromEntries(userIds.map((userId) => [userId, {
-      canShare: { viewer: true, editor: true, owner: true },
-      canChangeRole: { viewer: true, editor: true, owner: true },
-      canUnshare: true,
-    } satisfies core.MemberActionCapabilities])),
-  );
+  vi.mocked(core.getMemberActionCapabilities).mockReturnValue({
+    canShare: { viewer: true, editor: true, owner: true },
+    canChangeRole: { viewer: true, editor: true, owner: true },
+    canUnshare: true,
+  });
   vi.mocked(core.listPendingInvites).mockResolvedValue([]);
   vi.mocked(core.getFileDetails).mockResolvedValue({
     ownerUserId: SESSION.userId,
@@ -716,7 +707,6 @@ describe("vaults", () => {
   it("creates a vault via core.createVault with untitled name and inline rename", async () => {
     await loginAndReachVaults();
     vi.mocked(core.listFiles).mockResolvedValue([]);
-    vi.mocked(core.listSubfolders).mockResolvedValue([]);
     vi.mocked(core.listMembers).mockResolvedValue([]);
     vi.mocked(core.getVaultDetails).mockResolvedValue({
       name: "Untitled vault",
@@ -870,7 +860,6 @@ describe("vaults", () => {
   it("keeps a later vault selected when an earlier vault deletion finishes", async () => {
     const deletion = deferred<{ id: string; deleted: boolean }>();
     vi.mocked(core.listFiles).mockResolvedValue([]);
-    vi.mocked(core.listSubfolders).mockResolvedValue([]);
     vi.mocked(core.listMembers).mockResolvedValue([]);
     vi.mocked(core.listVaults).mockResolvedValue([
       { id: "!a:localhost", name: "A" },
@@ -897,35 +886,9 @@ describe("vaults", () => {
 });
 
 describe("vault contents", () => {
-  it("creates a subfolder via button + inline rename", async () => {
-    const user = await openVault();
-    vi.mocked(core.createSubfolder).mockResolvedValue({ id: "!sub:localhost", name: "Untitled folder" });
-    vi.mocked(core.listSubfolders).mockResolvedValue([{ id: "!sub:localhost", name: "Child" }]);
-
-    await user.click(screen.getByTestId("create-subfolder"));
-    expect(core.createSubfolder).toHaveBeenCalledWith(
-      expect.anything(),
-      "!vault:localhost",
-      "Untitled folder",
-      abortOptions(),
-    );
-
-    const renameInput = await screen.findByTestId("rename-input");
-    fireEvent.change(renameInput, { target: { value: "Child" } });
-    fireEvent.keyDown(renameInput, { key: "Enter" });
-    await waitFor(() =>
-      expect(core.renameFolder).toHaveBeenCalledWith(
-        expect.anything(),
-        "!sub:localhost",
-        "Child",
-        abortOptions(),
-      ),
-    );
-  });
-
   it("uploads a picked file via core.uploadFile", async () => {
     const user = await openVault();
-    vi.mocked(core.uploadFile).mockResolvedValue({ id: "$new", name: "hello.txt", ownerUserId: SESSION.userId, backupState: "settled", uploadReceipt: { treeId: "!vault:localhost", mediaId: "mxc://localhost/file", fileId: "$new", listingEventId: "$listing" }, backupTarget: { treeId: "!vault:localhost", fileId: "$new", metadataEventId: "$new" } });
+    vi.mocked(core.uploadFile).mockResolvedValue({ id: "$new", name: "hello.txt", ownerUserId: SESSION.userId, backupState: "settled", uploadReceipt: { treeId: "!vault:localhost", mediaId: "mxc://localhost/file", fileId: "$new" }, backupTarget: { treeId: "!vault:localhost", fileId: "$new", metadataEventId: "$new" } });
     vi.mocked(core.listFiles).mockResolvedValue([{
       id: "$new", name: "hello.txt", ownerUserId: SESSION.userId, canRename: true, canDelete: true,
     }]);
@@ -947,64 +910,25 @@ describe("vault contents", () => {
     expect(await screen.findByText("hello.txt")).toBeInTheDocument();
   });
 
-  it("clears root contents while a nested folder is still loading", async () => {
-    const childFiles = deferred<Array<{
-      id: string;
-      name: string;
-      ownerUserId: string;
-      canRename: boolean;
-      canDelete: boolean;
-    }>>();
-    const childDetails = deferred<{
-      name: string;
-      id: string;
-      createdAt: string | null;
-      memberCount: number | null;
-    }>();
+  it("navigates logical path folders inside a single-room vault", async () => {
     const user = await openVault("Docs", {
-      files: [{ id: "$root", name: "root.txt" }],
-      subfolders: [{ id: "!sub:localhost", name: "Child" }],
+      files: [
+        { id: "$root", name: "root.txt" },
+        { id: "$nested", name: "reports/2026/summary.txt" },
+      ],
     });
-    await screen.findByText("root.txt");
-    await waitFor(() =>
-      expect(screen.getByTestId("details-panel").querySelector(".details-list dd")).toHaveTextContent(
-        "Docs",
-      ),
-    );
+    expect(await screen.findByText("root.txt")).toBeInTheDocument();
+    expect(screen.getByTestId("path-folder-item")).toHaveTextContent("reports");
 
-    vi.mocked(core.listFiles).mockImplementation(async (_, id) =>
-      id === "!sub:localhost" ? childFiles.promise : [{
-        id: "$root", name: "root.txt", ownerUserId: SESSION.userId, canRename: true, canDelete: true,
-      }],
-    );
-    vi.mocked(core.listSubfolders).mockImplementation(async (_, id) =>
-      id === "!sub:localhost" ? [] : [{ id: "!sub:localhost", name: "Child" }],
-    );
-    vi.mocked(core.getFolderDetails).mockReturnValue(childDetails.promise);
-
-    await user.click(screen.getByTestId("subfolder-item").querySelector(".row-name-btn")!);
+    await user.click(screen.getByTestId("open-path-folder"));
     expect(screen.queryByText("root.txt")).not.toBeInTheDocument();
-    expect(screen.getByTestId("vault-detail")).toHaveAttribute("data-folder-id", "!sub:localhost");
-    expect(screen.getByTestId("details-panel").querySelector(".details-list dd")).toBeNull();
+    expect(screen.getByTestId("path-folder-item")).toHaveTextContent("2026");
 
-    childFiles.resolve([]);
-    childDetails.resolve({
-      name: "Child",
-      id: "!sub:localhost",
-      createdAt: null,
-      memberCount: 1,
-    });
-    expect(await screen.findByTestId("no-files")).toBeInTheDocument();
-    expect(screen.getByTestId("vault-detail")).toHaveAttribute("data-folder-id", "!sub:localhost");
-    expect(screen.getByTestId("vault-detail")).not.toHaveAttribute("data-vault-id");
-    expect(screen.queryByTestId("members-panel")).not.toBeInTheDocument();
+    await user.click(screen.getByTestId("open-path-folder"));
+    expect(screen.getByText("summary.txt")).toBeInTheDocument();
 
-    await user.click(screen.getAllByTestId("breadcrumb-item")[0]);
-    await waitFor(() =>
-      expect(screen.getByTestId("vault-detail")).toHaveAttribute("data-vault-id", "!vault:localhost"),
-    );
-    expect(screen.getByTestId("vault-detail")).not.toHaveAttribute("data-folder-id");
-    expect(screen.getByTestId("members-panel")).toBeInTheDocument();
+    await user.click(screen.getAllByTestId("breadcrumb-item")[0]!);
+    expect(screen.getByText("root.txt")).toBeInTheDocument();
   });
 
   it("shows the complete backend error when upload fails with 413", async () => {
@@ -1085,35 +1009,6 @@ describe("vault contents", () => {
     vi.unstubAllGlobals();
   });
 
-  it("renames and deletes a subfolder", async () => {
-    const user = await openVault("Docs", { subfolders: [{ id: "!sub:localhost", name: "Child" }] });
-    await waitFor(() => expect(screen.getByTestId("subfolder-item")).toHaveTextContent("Child"));
-
-    await user.click(screen.getByTestId("rename-subfolder"));
-    const input = screen.getByTestId("rename-input");
-    fireEvent.change(input, { target: { value: "Renamed" } });
-    fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() =>
-      expect(core.renameFolder).toHaveBeenCalledWith(
-        expect.anything(),
-        "!sub:localhost",
-        "Renamed",
-        abortOptions(),
-      ),
-    );
-
-    vi.stubGlobal("confirm", () => true);
-    await user.click(screen.getByTestId("delete-subfolder"));
-    await waitFor(() =>
-      expect(core.deleteFolder).toHaveBeenCalledWith(
-        expect.anything(),
-        "!sub:localhost",
-        abortOptions(),
-      ),
-    );
-    vi.unstubAllGlobals();
-  });
-
   it("shows the details panel when a vault is open", async () => {
     await openVault();
     expect(screen.getByTestId("details-panel")).toBeInTheDocument();
@@ -1128,21 +1023,15 @@ describe("vault contents", () => {
     expect(screen.getByTestId("details-panel").querySelector(".details-list")).toBeNull();
   });
 
-  it("uses vault details at the root and folder details for a selected subfolder", async () => {
+  it("shows vault details and switches to file details on selection", async () => {
     vi.mocked(core.getVaultDetails).mockResolvedValue({
       name: "Docs",
       id: "!vault:localhost",
       createdAt: null,
       memberCount: 1,
     });
-    vi.mocked(core.getFolderDetails).mockResolvedValue({
-      name: "Child",
-      id: "!sub:localhost",
-      createdAt: null,
-      memberCount: 1,
-    });
     const user = await openVault("Docs", {
-      subfolders: [{ id: "!sub:localhost", name: "Child" }],
+      files: [{ id: "$f1", name: "file.txt" }],
     });
 
     await waitFor(() =>
@@ -1152,11 +1041,12 @@ describe("vault contents", () => {
         abortOptions(),
       ),
     );
-    await user.click(screen.getByTestId("subfolder-item"));
+    await user.click(await screen.findByTestId("file-item"));
     await waitFor(() =>
-      expect(core.getFolderDetails).toHaveBeenCalledWith(
+      expect(core.getFileDetails).toHaveBeenCalledWith(
         expect.anything(),
-        "!sub:localhost",
+        "!vault:localhost",
+        "$f1",
         abortOptions(),
       ),
     );
@@ -1172,7 +1062,6 @@ describe("sharing", () => {
       { id: "!b:localhost", name: "B" },
     ]);
     vi.mocked(core.listFiles).mockResolvedValue([]);
-    vi.mocked(core.listSubfolders).mockResolvedValue([]);
     vi.mocked(core.getVaultDetails).mockResolvedValue({
       name: "Vault",
       id: "!vault:localhost",
@@ -1210,7 +1099,6 @@ describe("sharing", () => {
       { id: "!b:localhost", name: "B" },
     ]);
     vi.mocked(core.listFiles).mockResolvedValue([]);
-    vi.mocked(core.listSubfolders).mockResolvedValue([]);
     vi.mocked(core.getVaultDetails).mockResolvedValue({
       name: "Vault",
       id: "!vault:localhost",
