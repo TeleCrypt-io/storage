@@ -1,81 +1,93 @@
 # TeleCrypt.io CLI
 
-The command-line interface for TeleCrypt.io account registration and end-to-end encrypted Matrix storage.
+`telecrypt-io` is a standalone Linux executable for MAS account registration and
+end-to-end encrypted Matrix storage. It uses the official upstream Matrix Rust SDK,
+vodozemac, Rustls, and bundled SQLite. No Node runtime, external lock utility,
+OpenSSL library, or system SQLite library is required.
 
-Current TeleCrypt project facts and product decisions are maintained in the canonical
-[`www.telecrypt.io/llms.txt`](https://www.telecrypt.io/llms.txt); this README documents the CLI commands.
-
-This package is maintained in the [`storage`](https://github.com/TeleCrypt-io/storage)
-repository under `cli/`. It has an independent lockfile and release tag so CLI checks and
-release archives remain isolated from the Web package at the repository root.
-
-The CLI runs on Linux and requires Node.js `>=24.22.1`; release tooling verifies that exact Node.js
-version and npm `11.19.0`.
-
-It consumes one exact public `@telecrypt-io/storage` library version and provides the
-`telecrypt-io storage` command group: login, mandatory Decryption Key Safe setup or restoration,
-shared vaults and nested folders, and file
-upload, download, rename, and deletion.
-
-**Distribution:** the standalone CLI is available only as an exact
-[GitHub Release](https://github.com/TeleCrypt-io/storage/releases), never from the NPM registry.
+Each vault is one private encrypted Matrix room. Folder names are attachment paths,
+such as `docs/2026/report.pdf`; folders do not create rooms. Standard Matrix clients
+can decrypt and display the standard `m.file` attachments.
+Paths must be relative POSIX paths without empty, whitespace-only, `.` or `..`
+segments, leading/trailing slashes, backslashes, or control characters. Listing
+prefers `io.telecrypt.path`, then `filename`, then `body`, including renamed files.
 
 ## Install
 
-```bash
-npm install -g --ignore-scripts https://github.com/TeleCrypt-io/storage/releases/download/storage-cli-vX.Y.Z/storage-cli-vX.Y.Z.tgz
+Download the `storage-cli-vX.Y.Z-linux-x86_64.tar.gz` archive from this repository's
+GitHub Releases, verify its published checksum and artifact attestation, extract it,
+and put `telecrypt-io` on your PATH. The archive includes the project `LICENSE`,
+Cargo third-party notices, and command documentation.
+
+## Build and test
+
+With Rust and a standard Linux C compiler available:
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cd cli
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked --release
+./target/release/telecrypt-io --help
 ```
 
-Replace `X.Y.Z` with an existing release version. `npm` is used only as the Node installer: the
-archive and its bundled runtime dependencies are fetched from GitHub, not from the NPM registry.
-This installs the `telecrypt-io` executable. The library source is in
-[`TeleCrypt-io/storage-sdk`](https://github.com/TeleCrypt-io/storage-sdk).
+SQLite and the Rustls provider's native components compile from bundled upstream
+sources; system development packages for SQLite and OpenSSL are unnecessary.
+Tests use loopback mock servers and temporary profiles, including real SDK SQLite
+and E2EE attachment/message encryption. They do not use your normal profile.
 
-## Usage
+## Start
 
-Create a TeleCrypt account without a browser using
-`telecrypt-io register --homeserver https://backend.telecrypt.io --server-name telecrypt.io --email you@example.com --credentials-file ./account.json`.
-The generated password stays in that new private file. Registration requires email verification;
-enter the emailed code at the prompt, supply `--email-code <code>`, or pipe it with `--email-code -`.
-After verification, the authenticated session stays in the CLI profile.
-See [the command reference](./CLI.md#headless-account-registration) for registration and recovery options.
+```sh
+telecrypt-io storage login --homeserver https://backend.telecrypt.io --server-name telecrypt.io
+telecrypt-io storage key-safe setup --output ./recovery-key
+telecrypt-io storage key-safe confirm-saved
+telecrypt-io storage vault create Documents --json
+```
 
-Account sessions use MAS/OIDC device authorization; passwords are entered only into MAS registration and authentication flows.
-The Decryption Key Safe must be set up and its Recovery Key preserved before using Storage. A new
-client login to an existing account must restore the Safe first. See the [canonical CLI reference](./CLI.md)
-for commands, profile handling, JSON output, sharing, file operations, and Safe setup/restoration.
+Use `storage login --no-browser` for device authorization on a headless host. On a
+new device for an existing account, use `storage key-safe restore` instead of setup.
+Keep the Recovery Key outside the profile and computer before confirming it.
+With registration's `--email-code -`, wait for `Email verification code: ` on stderr
+before supplying the code on stdin and closing the pipe.
 
-See [CLI.md](./CLI.md) for the full command reference.
+Fresh session tokens are reused; refresh/discovery occurs within 120 seconds of
+expiry or on an explicit unknown-token retry. Logout preparation and revocation
+each have a two-minute limit and handle SIGINT/SIGTERM. An authorized logout retry
+resumes revocation directly, using its saved progress.
 
-## Licence
+Pending receipts block deleting their vault. Failed media uploads attempt automatic
+owner cleanup; confirmed absence releases the receipt. Cleanup also reconciles
+encrypted attachments whose historical events omit transaction IDs and skips
+already-redacted events. File deletion removes media first, then redacts the original
+before its replacements. Close failures preserve acknowledged results and IDs in
+the error's `committed` field.
 
-The packaged release contains the [Business Source License 1.1](./LICENSE). In the source
-repository, the authoritative copy is the [root license](../LICENSE). Non-commercial use is
-permitted; it converts to Apache License 2.0 on 2030-07-20.
+The full contract and commands are in [CLI.md](CLI.md).
 
-For commercial licensing, contact TeleCrypt.io.
+## Implementation
 
-## Third-party notices
+`main.rs` defines commands and command deadlines. `profile.rs` and `lock.rs` own
+private filesystem state and POSIX locking. `oidc.rs`, `register.rs`, and `session.rs`
+own MAS authentication, device identity, refresh, and retryable logout. `keysafe.rs`
+uses native SDK recovery, cross-signing, Secret Storage, and key backup. `vault.rs`,
+`files.rs`, and `media.rs` implement single-room vaults, standard encrypted files,
+and owner-only physical deletion. `output.rs` keeps diagnostics secret-free.
 
-The CLI bundles exact runtime dependencies. Each release archive includes a generated
-`THIRD-PARTY-LICENSES.txt` inventory from the lockfile. Before packing, the release workflow checks
-that each bundled package has one license file in the installed dependencies; use the copy inside
-the archive as the authoritative dependency notice.
+Sessions and small workflow receipts are JSON; all Matrix crypto and room state
+live in native SQLite stores. There are no JSON crypto snapshots or custom
+cryptographic implementations. The experimental Node CLI profile is not imported;
+use a new profile and restore your account's Recovery Key.
 
-Logout protects an unconfirmed newly generated Recovery Key. Save it with `storage key-safe setup
---output <new-private-file>` and explicitly run `storage key-safe confirm-saved` first. The deliberate
-`storage logout --abandon-unconfirmed-recovery-key` action permanently abandons access to the created
-Safe if the key was never preserved. It does not bypass unsettled backups or incomplete uploads.
+## Release and licensing
 
-Exact unsettled backup targets and upload receipts persist in the private profile across commands.
-`storage key-safe setup` retries those targets without repeating mutations. `storage file pending-uploads`
-lists receipts under the profile lock. Incomplete uploads must be reconciled or explicitly cleaned up
-before logout. Successful committed-upload backup settlement releases its receipt; cleanup releases an
-incomplete receipt only after success. JSON upload errors include `outcome` and `uploadReceipt` with
-named media, attachment, metadata and listing identifiers. A published-but-unobserved upload needs a
-refresh/backup retry, not another upload. A cleanup failure after an acknowledged mutation retains its
-committed identifiers in the error. Recovery Keys go to one deliberate output channel or a private file.
+CLI tags use `storage-cli-vX.Y.Z`. The existing release workflow validates formatting,
+Clippy, tests, and a release build, generates notices with pinned `cargo-about`,
+packages the stripped binary and license files, and attests the published archive.
+Publication belongs to GitHub Actions. Web releases retain their separate flow.
+CLI package/tag version mismatches fail before formatting, tests, or compilation.
 
-The Linux `flock` utility must be installed. The CLI locks an open profile directory descriptor for
-the command lifetime; lock acquisition times out with a busy error, and process exit releases the lock.
-Profile writes flush the file and, where supported, its parent directory after atomic replacement.
+The root `LICENSE` is authoritative (Business Source License 1.1). Cargo dependencies
+retain their upstream licenses, reproduced in the release's `THIRD-PARTY-NOTICES.txt`.

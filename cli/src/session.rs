@@ -1,0 +1,261 @@
+use crate::{
+    files, keysafe,
+    oidc::{self, Session},
+    output::{Context, Error, Result},
+    profile::{Profile, private_dir},
+};
+use matrix_sdk::{
+    Client, SessionMeta, SessionTokens,
+    authentication::matrix::MatrixSession,
+    config::{RequestConfig, SyncSettings},
+    encryption::{BackupDownloadStrategy, EncryptionSettings},
+};
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+pub struct Opened {
+    pub client: Client,
+    pub http: reqwest::Client,
+    pub session: Session,
+    pub profile: Profile,
+}
+
+impl Opened {
+    pub async fn open(profile: &Profile) -> Result<Self> {
+        if profile.read::<Value>("logout.json")?.is_some() {
+            return Err(Error::new("logout is incomplete; retry storage logout"));
+        }
+        let http = oidc::http()?;
+        let mut session = Session::load(profile)?;
+        if session.user_id.is_none() {
+            return Err(Error::new(
+                "login identity is unconfirmed; run logout to revoke the pending session",
+            ));
+        }
+        session.refresh(&http, profile, false).await?;
+        let db = profile.path("db");
+        private_dir(&db)?;
+        let client = Client::builder()
+            .homeserver_url(&session.homeserver)
+            .sqlite_store(db, None)
+            .http_client(http.clone())
+            .request_config(
+                RequestConfig::default()
+                    .timeout(Duration::from_secs(30))
+                    .retry_limit(2),
+            )
+            .with_encryption_settings(EncryptionSettings {
+                auto_enable_cross_signing: false,
+                auto_enable_backups: false,
+                backup_download_strategy: BackupDownloadStrategy::AfterDecryptionFailure,
+            })
+            .build()
+            .await
+            .context("cannot open native Matrix SQLite stores")?;
+        // Refresh is explicitly performed against the persisted OIDC authority above.
+        // Do not hand MAS refresh tokens to the Matrix /refresh endpoint.
+        client
+            .matrix_auth()
+            .restore_session(
+                MatrixSession {
+                    meta: SessionMeta {
+                        user_id: session
+                            .user_id
+                            .as_ref()
+                            .unwrap()
+                            .parse()
+                            .context("invalid saved Matrix user ID")?,
+                        device_id: session.device_id.as_str().into(),
+                    },
+                    tokens: SessionTokens {
+                        access_token: session.access_token.clone(),
+                        refresh_token: None,
+                    },
+                },
+                Default::default(),
+            )
+            .await
+            .context("cannot restore Matrix device from SQLite")?;
+        client
+            .encryption()
+            .wait_for_e2ee_initialization_tasks()
+            .await;
+        let opened = Self {
+            client,
+            http,
+            session,
+            profile: profile.clone(),
+        };
+        opened.sync().await?;
+        Ok(opened)
+    }
+
+    pub async fn sync(&self) -> Result<()> {
+        self.client
+            .sync_once(SyncSettings::default().timeout(Duration::from_secs(0)))
+            .await
+            .context("Matrix synchronization failed")?;
+        Ok(())
+    }
+
+    pub async fn settle(&self) -> Result<()> {
+        let backups = self.client.encryption().backups();
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            std::future::IntoFuture::into_future(backups.wait_for_steady_state()),
+        )
+        .await
+        .context("room-key backup timed out; retain this profile and retry key-safe setup")?
+        .context("room-key backup failed; retain this profile and retry key-safe setup")?;
+        self.profile.remove("backup-pending.json")?;
+        files::settled_receipts(&self.profile)
+    }
+
+    pub fn mark_backup(&self) -> Result<()> {
+        self.profile
+            .write("backup-pending.json", &json!({"pending":true}))
+    }
+
+    pub async fn close(self) -> Result<()> {
+        // No sync loop or automatic token-refresh task is started. SDK SQLite writes
+        // are awaited by each operation; dropping this client releases its stores.
+        let profile = self.profile.clone();
+        drop(self);
+        profile.validate_tree()
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogoutProgress {
+    pub access_revoked: bool,
+    pub refresh_revoked: bool,
+    pub remote_done: bool,
+}
+
+pub fn logout_guard(profile: &Profile, abandon: bool) -> Result<()> {
+    if !files::receipts(profile)?.is_empty() {
+        return Err(Error::new(
+            "pending upload receipts remain; settle or clean up uploads before logout",
+        ));
+    }
+    if keysafe::local(profile)?.pending.is_some() && !abandon {
+        return Err(Error::new(
+            "Recovery Key is unconfirmed; save it and run key-safe confirm-saved, or explicitly use logout --abandon-unconfirmed-recovery-key",
+        ));
+    }
+    Ok(())
+}
+
+pub async fn revoke(profile: &Profile, http: &reqwest::Client) -> Result<()> {
+    let mut progress: LogoutProgress = profile.read("logout.json")?.unwrap_or_default();
+    if progress.remote_done {
+        return profile.clear_after_logout();
+    }
+    let mut session = Session::load(profile)?;
+    // From here, retries must go directly to revocation, never reopen the SDK
+    // with an access token that may already have been revoked.
+    profile.write("logout.json", &progress)?;
+    if let Some(url) = &session.authority.revocation_endpoint {
+        let mut failure = false;
+        // Attempt both independently, even if the first request fails.
+        for (hint, token, done) in [
+            (
+                "access_token",
+                Some(session.access_token.as_str()),
+                &mut progress.access_revoked,
+            ),
+            (
+                "refresh_token",
+                session.refresh_token.as_deref(),
+                &mut progress.refresh_revoked,
+            ),
+        ] {
+            if *done {
+                continue;
+            }
+            if let Some(token) = token {
+                let result = http
+                    .post(oidc::endpoint(url)?)
+                    .form(&[
+                        ("token", token),
+                        ("token_type_hint", hint),
+                        ("client_id", &session.client_id),
+                    ])
+                    .send()
+                    .await;
+                match result {
+                    Ok(response) if response.status().is_success() => *done = true,
+                    _ => failure = true,
+                }
+            } else {
+                *done = true;
+            }
+        }
+        progress.remote_done = progress.access_revoked && progress.refresh_revoked;
+        profile.write("logout.json", &progress)?;
+        if failure {
+            return Err(Error::new(
+                "MAS token revocation is incomplete; profile retained; retry logout",
+            ));
+        }
+    } else {
+        let result = session
+            .request(
+                http,
+                Method::POST,
+                "/_matrix/client/v3/logout",
+                Some(&json!({})),
+            )
+            .await;
+        if let Err(e) = result {
+            if e.details["code"] != "M_UNKNOWN_TOKEN" {
+                profile.write("logout.json", &progress)?;
+                return Err(e);
+            }
+            session.refresh(http, profile, true).await?;
+            session
+                .request(
+                    http,
+                    Method::POST,
+                    "/_matrix/client/v3/logout",
+                    Some(&json!({})),
+                )
+                .await?;
+        }
+        progress.remote_done = true;
+        profile.write("logout.json", &progress)?;
+    }
+    profile.clear_after_logout()
+}
+
+pub async fn prepare_logout(profile: &Profile, abandon: bool) -> Result<bool> {
+    let progress: Option<LogoutProgress> = profile.read("logout.json")?;
+    if progress.as_ref().is_some_and(|p| p.remote_done) {
+        profile.clear_after_logout()?;
+        return Ok(false);
+    }
+    if progress.is_none() {
+        logout_guard(profile, abandon)?;
+    }
+    let session: Option<Session> = profile.read("session.json")?;
+    if session.is_none() {
+        profile.clear_after_logout()?;
+        return Ok(false);
+    }
+    if progress.is_none() && session.as_ref().unwrap().user_id.is_some() {
+        let opened = Opened::open(profile).await?;
+        let must_settle = keysafe::local(profile)?.ready
+            || profile.read::<Value>("backup-pending.json")?.is_some();
+        let result = if must_settle {
+            opened.settle().await
+        } else {
+            Ok(())
+        };
+        opened.close().await?;
+        result?;
+    }
+    Ok(true)
+}

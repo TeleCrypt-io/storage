@@ -1,0 +1,5 @@
+accepted = ["Apache-2.0", "MIT", "BSD-3-Clause", "BSD-2-Clause", "ISC", "Unicode-3.0", "Zlib", "CDLA-Permissive-2.0", "OpenSSL", "LicenseRef-ring", "MPL-2.0", "CC0-1.0", "Unlicense", "BSL-1.0", "0BSD", "Unicode-DFS-2016"]
+private = { ignore = true }
+targets = ["x86_64-unknown-linux-gnu"]
+ignore-dev-dependencies = true
+workarounds = ["ring", "rustls"]

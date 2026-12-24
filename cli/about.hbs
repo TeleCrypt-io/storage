@@ -1,0 +1,13 @@
+TeleCrypt.io CLI — Cargo third-party notices
+
+{{#each licenses}}
+======================================================================
+{{name}} ({{id}})
+Used by:
+{{#each used_by}}
+  {{crate.name}} {{crate.version}} {{crate.repository}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

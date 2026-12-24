@@ -28,17 +28,29 @@ jobs:
           persist-credentials: false
 
       - uses: actions/setup-node@v7.0.0
+        if: startsWith(github.ref_name, 'storage-web-v')
         with:
           node-version-file: .node-version
           package-manager-cache: false
 
       - name: Pin npm to the selected source version
+        if: startsWith(github.ref_name, 'storage-web-v')
         shell: bash
         run: |
           set -euo pipefail
           npm_version="$(node -p 'require("./package.json").packageManager.replace(/^npm@/u, "")')"
           npm install --global "npm@$npm_version"
           test "$(npm --version)" = "$npm_version"
+
+      - name: Install the CLI Rust toolchain and notice generator
+        if: startsWith(github.ref_name, 'storage-cli-v')
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustup override set 1.100.1
+          cargo install cargo-about --version 0.9.3 --locked --features cli
 
       - name: Prepare and validate the selected release
         shell: bash
