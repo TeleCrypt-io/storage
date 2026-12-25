@@ -24,23 +24,11 @@ pub struct Opened {
 }
 
 impl Opened {
-    pub async fn open(profile: &Profile) -> Result<Self> {
-        Self::open_with_sync(profile, true).await
-    }
-
-    pub async fn open_with_sync(profile: &Profile, initial_sync: bool) -> Result<Self> {
-        if profile.read::<Value>("logout.json")?.is_some() {
-            return Err(Error::new("logout is incomplete; retry storage logout"));
-        }
-        let http = oidc::http()?;
-        let media_http = oidc::media_http()?;
-        let mut session = Session::load(profile)?;
-        if session.user_id.is_none() {
-            return Err(Error::new(
-                "login identity is unconfirmed; run logout to revoke the pending session",
-            ));
-        }
-        session.refresh(&http, profile, false).await?;
+    async fn build_client(
+        http: &reqwest::Client,
+        profile: &Profile,
+        session: &Session,
+    ) -> Result<Client> {
         let db = profile.path("db");
         private_dir(&db)?;
         let client = Client::builder()
@@ -63,7 +51,7 @@ impl Opened {
             .build()
             .await
             .context("cannot open native Matrix SQLite stores")?;
-        // Refresh is explicitly performed against the persisted OIDC authority above.
+        // Refresh is explicitly performed against the persisted OIDC authority.
         // Do not hand MAS refresh tokens to the Matrix /refresh endpoint.
         client
             .matrix_auth()
@@ -91,6 +79,27 @@ impl Opened {
             .encryption()
             .wait_for_e2ee_initialization_tasks()
             .await;
+        Ok(client)
+    }
+
+    pub async fn open(profile: &Profile) -> Result<Self> {
+        Self::open_with_sync(profile, true).await
+    }
+
+    pub async fn open_with_sync(profile: &Profile, initial_sync: bool) -> Result<Self> {
+        if profile.read::<Value>("logout.json")?.is_some() {
+            return Err(Error::new("logout is incomplete; retry storage logout"));
+        }
+        let http = oidc::http()?;
+        let media_http = oidc::media_http()?;
+        let mut session = Session::load(profile)?;
+        if session.user_id.is_none() {
+            return Err(Error::new(
+                "login identity is unconfirmed; run logout to revoke the pending session",
+            ));
+        }
+        session.refresh(&http, profile, false).await?;
+        let client = Self::build_client(&http, profile, &session).await?;
         let opened = Self {
             client,
             http,
@@ -102,6 +111,25 @@ impl Opened {
             opened.sync().await?;
         }
         Ok(opened)
+    }
+
+    pub async fn refresh_for_retry(&mut self) -> Result<()> {
+        self.session
+            .refresh(&self.http, &self.profile, true)
+            .await?;
+        self.client = Self::build_client(&self.http, &self.profile, &self.session).await?;
+        Ok(())
+    }
+
+    pub async fn refresh_if_needed(&mut self) -> Result<bool> {
+        if self.session.expires_at > oidc::now().saturating_add(120) {
+            return Ok(false);
+        }
+        self.session
+            .refresh(&self.http, &self.profile, false)
+            .await?;
+        self.client = Self::build_client(&self.http, &self.profile, &self.session).await?;
+        Ok(true)
     }
 
     pub async fn sync(&self) -> Result<()> {
@@ -147,16 +175,21 @@ pub struct LogoutProgress {
     pub remote_done: bool,
 }
 
-pub fn logout_guard(profile: &Profile, abandon: bool) -> Result<()> {
-    if files::receipts(profile)?
-        .iter()
-        .any(|r| r.outcome != "event-acknowledged-backup-pending")
+pub fn logout_guard(
+    profile: &Profile,
+    abandon_recovery_key: bool,
+    abandon_inaccessible_uploads: bool,
+) -> Result<()> {
+    if !abandon_inaccessible_uploads
+        && files::receipts(profile)?
+            .iter()
+            .any(|r| r.outcome != "event-acknowledged-backup-pending")
     {
         return Err(Error::new(
-            "pending upload receipts remain; settle or clean up uploads before logout",
+            "pending upload receipts remain; settle or clean up uploads before logout (or use --abandon-inaccessible-uploads if vault access was lost)",
         ));
     }
-    if keysafe::local(profile)?.pending.is_some() && !abandon {
+    if keysafe::local(profile)?.pending.is_some() && !abandon_recovery_key {
         return Err(Error::new(
             "Recovery Key is unconfirmed; save it and run key-safe confirm-saved, or explicitly use logout --abandon-unconfirmed-recovery-key",
         ));
@@ -246,14 +279,18 @@ pub async fn revoke(profile: &Profile, http: &reqwest::Client) -> Result<()> {
     profile.clear_after_logout()
 }
 
-pub async fn prepare_logout(profile: &Profile, abandon: bool) -> Result<bool> {
+pub async fn prepare_logout(
+    profile: &Profile,
+    abandon_recovery_key: bool,
+    abandon_inaccessible_uploads: bool,
+) -> Result<bool> {
     let progress: Option<LogoutProgress> = profile.read("logout.json")?;
     if progress.as_ref().is_some_and(|p| p.remote_done) {
         profile.clear_after_logout()?;
         return Ok(false);
     }
     if progress.is_none() {
-        logout_guard(profile, abandon)?;
+        logout_guard(profile, abandon_recovery_key, abandon_inaccessible_uploads)?;
     }
     let session: Option<Session> = profile.read("session.json")?;
     if session.is_none() {

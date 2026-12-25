@@ -68,6 +68,8 @@ enum Storage {
     Logout {
         #[arg(long)]
         abandon_unconfirmed_recovery_key: bool,
+        #[arg(long)]
+        abandon_inaccessible_uploads: bool,
     },
     KeySafe {
         #[command(subcommand)]
@@ -208,9 +210,13 @@ async fn run(cli: Cli, profile: &Profile) -> Result<Value> {
             command:
                 Storage::Logout {
                     abandon_unconfirmed_recovery_key,
+                    abandon_inaccessible_uploads,
                 },
         } => {
-            let _ = abandon_unconfirmed_recovery_key;
+            let _ = (
+                abandon_unconfirmed_recovery_key,
+                abandon_inaccessible_uploads,
+            );
             unreachable!("logout is handled across runtime shutdown")
         }
         Command::Storage {
@@ -228,7 +234,7 @@ async fn run(cli: Cli, profile: &Profile) -> Result<Value> {
                         command: KeySafe::Restore { .. }
                     }
                 );
-            let opened = Opened::open_with_sync(profile, initial_sync).await?;
+            let mut opened = Opened::open_with_sync(profile, initial_sync).await?;
             let result = async {
                 match command {
                     Storage::Whoami => Ok(json!({"userId":opened.session.user_id,"deviceId":opened.session.device_id,"homeserver":opened.session.homeserver,"keySafe":keysafe::status(&opened).await?})),
@@ -253,12 +259,12 @@ async fn run(cli: Cli, profile: &Profile) -> Result<Value> {
                     Storage::File { command } => {
                         keysafe::require_ready(&opened).await?;
                         match command {
-                            FileCommand::Upload { vault_id, path, name } => files::upload(&opened, &vault_id, &path, name.as_deref()).await,
-                            FileCommand::CleanupUpload { vault_id, media_id, event_id } => files::cleanup(&opened, &vault_id, &media_id, event_id.as_deref()).await,
+                            FileCommand::Upload { vault_id, path, name } => files::upload(&mut opened, &vault_id, &path, name.as_deref()).await,
+                            FileCommand::CleanupUpload { vault_id, media_id, event_id } => files::cleanup(&mut opened, &vault_id, &media_id, event_id.as_deref()).await,
                             FileCommand::List { vault_id } => files::list(&opened, &vault_id).await,
-                            FileCommand::Download { vault_id, file_id, dest_path } => files::download(&opened, &vault_id, &file_id, &dest_path).await,
+                            FileCommand::Download { vault_id, file_id, dest_path } => files::download(&mut opened, &vault_id, &file_id, &dest_path).await,
                             FileCommand::Rename { vault_id, file_id, name } => files::rename(&opened, &vault_id, &file_id, &name).await,
-                            FileCommand::Delete { vault_id, file_id } => files::delete(&opened, &vault_id, &file_id).await,
+                            FileCommand::Delete { vault_id, file_id } => files::delete(&mut opened, &vault_id, &file_id).await,
                             FileCommand::PendingUploads => unreachable!(),
                         }
                     }
@@ -301,14 +307,20 @@ fn execute(cli: Cli, profile: &Profile) -> Result<Value> {
         .build()
         .context("cannot create async runtime")?;
     if let Command::Storage {
-        command: Storage::Logout {
-            abandon_unconfirmed_recovery_key,
-        },
+        command:
+            Storage::Logout {
+                abandon_unconfirmed_recovery_key,
+                abandon_inaccessible_uploads,
+            },
     } = &cli.command
     {
         let prepared = runtime.block_on(with_deadline(
             Duration::from_secs(120),
-            session::prepare_logout(profile, *abandon_unconfirmed_recovery_key),
+            session::prepare_logout(
+                profile,
+                *abandon_unconfirmed_recovery_key,
+                *abandon_inaccessible_uploads,
+            ),
         ));
         // Stop every SDK background task and database handle before reading
         // the latest persisted tokens and attempting remote revocation.

@@ -190,7 +190,7 @@ describe("VaultContents single-room vault behavior", () => {
     expect(core.listFiles).toHaveBeenCalledWith(
       expect.anything(),
       "!vault-a:localhost",
-      { signal: accountSignal },
+      expect.objectContaining({ signal: accountSignal }),
     );
   });
 

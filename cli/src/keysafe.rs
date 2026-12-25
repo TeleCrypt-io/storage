@@ -165,7 +165,6 @@ pub async fn setup(opened: &Opened, output: Option<&Path>) -> Result<Value> {
     .context("invalid pending recovery metadata")?;
     let key = SecretStorageKey::from_account_data(&pending.key, content)
         .context("invalid pending Recovery Key")?;
-    opened.mark_backup()?;
     let secret_storage = opened.client.encryption().secret_storage();
     if let Some(default) = secret_storage
         .fetch_default_key_id()
@@ -182,6 +181,7 @@ pub async fn setup(opened: &Opened, output: Option<&Path>) -> Result<Value> {
                 "account uses another Secret Storage key; pending key retained; restore the account's existing key",
             ));
         }
+        opened.mark_backup()?;
         opened
             .client
             .encryption()
@@ -190,6 +190,7 @@ pub async fn setup(opened: &Opened, output: Option<&Path>) -> Result<Value> {
             .await
             .context("cannot resume Key Safe recovery")?;
     } else {
+        opened.mark_backup()?;
         opened
             .client
             .encryption()
@@ -249,10 +250,23 @@ pub async fn confirm(opened: &Opened) -> Result<Value> {
 
 pub async fn restore(opened: &Opened, key_stdin: bool) -> Result<Value> {
     let state = local(&opened.profile)?;
-    if state.pending.is_some() {
-        return Err(Error::new(
-            "a new Recovery Key is awaiting confirmation; resume setup or confirm-saved",
-        ));
+    if let Some(pending) = &state.pending {
+        // Allow restore to supersede an unconfirmed local pending key when the
+        // account already has a DIFFERENT Secret Storage key on the server.
+        let remote_differs = opened
+            .client
+            .encryption()
+            .secret_storage()
+            .fetch_default_key_id()
+            .await
+            .context("cannot inspect default Secret Storage key")?
+            .and_then(|ev| ev.deserialize().ok())
+            .is_some_and(|default| default.key_id != pending.key_id);
+        if !remote_differs {
+            return Err(Error::new(
+                "a new Recovery Key is awaiting confirmation; resume setup or confirm-saved",
+            ));
+        }
     }
     if state.ready && native_ready(opened).await? {
         return Err(Error::new("Key Safe is already ready on this device"));

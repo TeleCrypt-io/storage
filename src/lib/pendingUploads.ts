@@ -52,3 +52,15 @@ export function clearPendingUpload(account: Account, target: PendingUpload): voi
   if (remaining.length) window.localStorage.setItem(storageKey(account), JSON.stringify(remaining));
   else window.localStorage.removeItem(storageKey(account));
 }
+
+export function clearPendingUploadsForTarget(account: Account, treeId: string, fileId?: string): void {
+  const existing = loadPendingUploads(account);
+  const remaining = existing.filter((item) => {
+    if (item.treeId !== treeId) return true;
+    if (fileId === undefined) return false;
+    return item.fileId !== fileId;
+  });
+  if (remaining.length === existing.length) return;
+  if (remaining.length) window.localStorage.setItem(storageKey(account), JSON.stringify(remaining));
+  else window.localStorage.removeItem(storageKey(account));
+}

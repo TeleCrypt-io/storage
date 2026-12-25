@@ -177,7 +177,9 @@ pub async fn response_json(response: Response, operation: &str) -> Result<Value>
             | "slow_down"
             | "expired_token"
             | "access_denied"
-            | "invalid_grant" => code,
+            | "invalid_grant"
+            | "invalid_client"
+            | "unauthorized_client" => code,
             _ => "HTTP_ERROR",
         };
         return Err(Error::code(
@@ -295,6 +297,34 @@ impl Session {
         )
         .await
     }
+}
+
+pub async fn get_or_register_client(
+    client: &Client,
+    profile: &Profile,
+    authority: &Authority,
+    redirect_uri: &str,
+) -> Result<String> {
+    let key = format!("{}\n{redirect_uri}", authority.issuer);
+    let mut cache: std::collections::BTreeMap<String, String> =
+        profile.read("oidc-clients.json")?.unwrap_or_default();
+    if let Some(id) = cache.get(&key).filter(|s| !s.is_empty()) {
+        return Ok(id.clone());
+    }
+    let id = register_client(client, authority, redirect_uri).await?;
+    cache.insert(key, id.clone());
+    profile.write("oidc-clients.json", &cache)?;
+    Ok(id)
+}
+
+pub fn evict_cached_client(profile: &Profile, issuer: &str, redirect_uri: &str) -> Result<()> {
+    let key = format!("{issuer}\n{redirect_uri}");
+    let mut cache: std::collections::BTreeMap<String, String> =
+        profile.read("oidc-clients.json")?.unwrap_or_default();
+    if cache.remove(&key).is_some() {
+        profile.write("oidc-clients.json", &cache)?;
+    }
+    Ok(())
 }
 
 pub async fn register_client(
@@ -486,9 +516,25 @@ pub(super) async fn login_with_opener(
         expires_at: 0,
     };
     if no_browser {
+        const DEVICE_REDIRECT: &str = "https://telecrypt.io/";
         session.client_id =
-            register_client(&client, &session.authority, "https://telecrypt.io/").await?;
-        let grant = device_grant(&client, &session).await?;
+            get_or_register_client(&client, profile, &session.authority, DEVICE_REDIRECT).await?;
+        let grant = match device_grant(&client, &session).await {
+            Ok(grant) => grant,
+            Err(err)
+                if matches!(
+                    err.details["code"].as_str(),
+                    Some("invalid_client" | "unauthorized_client")
+                ) =>
+            {
+                evict_cached_client(profile, &session.authority.issuer, DEVICE_REDIRECT)?;
+                session.client_id =
+                    get_or_register_client(&client, profile, &session.authority, DEVICE_REDIRECT)
+                        .await?;
+                device_grant(&client, &session).await?
+            }
+            Err(err) => return Err(err),
+        };
         eprintln!("Open {} and enter code {}", grant.uri, grant.user_code);
         finish_device(&client, &mut session, &grant, profile).await?;
     } else {

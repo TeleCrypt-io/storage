@@ -1,7 +1,7 @@
 import type { MatrixClient } from "matrix-js-sdk";
 import { StorageError } from "./core/errors.js";
 
-/** Use the same account/device requirements for explicit and inherited sharing. */
+/** Verify reader cross-signing readiness BEFORE mutating room state or sending invitations. */
 export async function prepareReaderHistorySharing(
   client: MatrixClient,
   userId: string,
@@ -13,10 +13,9 @@ export async function prepareReaderHistorySharing(
   if (!recipient.master_keys?.[userId] || !recipient.self_signing_keys?.[userId] || devices.length === 0) {
     throw new StorageError("The reader must set up or unlock their Decryption Key Safe before sharing");
   }
-  return async () => {
-    const statuses = await Promise.all(devices.map((id) => crypto.getDeviceVerificationStatus(userId, id)));
-    if (!statuses.some((status) => status?.signedByOwner)) {
-      throw new StorageError("The invitation was sent, but history keys could not be shared; the reader must unlock their Decryption Key Safe, then retry sharing");
-    }
-  };
+  const statuses = await Promise.all(devices.map((id) => crypto.getDeviceVerificationStatus(userId, id)));
+  if (!statuses.some((status) => status?.signedByOwner)) {
+    throw new StorageError("History keys could not be shared; the reader must unlock their Decryption Key Safe before sharing");
+  }
+  return async () => undefined;
 }

@@ -136,7 +136,12 @@ impl Profile {
     fn is_owned_file(name: &str) -> bool {
         matches!(
             name,
-            "session.json" | "key-safe.json" | "backup-pending.json" | "logout.json" | ".lock"
+            "session.json"
+                | "key-safe.json"
+                | "backup-pending.json"
+                | "logout.json"
+                | "oidc-clients.json"
+                | ".lock"
         ) || (name.starts_with("upload-") && name.ends_with(".json"))
     }
 

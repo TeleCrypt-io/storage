@@ -2,7 +2,7 @@ import { observeStorage } from "../lib/observeStorage";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useStorage } from "../context/StorageContext";
 import * as core from "../lib/core";
-import type { FileDetails, VaultDetails } from "../lib/core";
+import type { FileDetails, ListedFileInfo, VaultDetails } from "../lib/core";
 import { MembersPanel } from "./MembersPanel";
 import { withAccountSignal } from "../lib/accountOperation";
 import { formatOperationError } from "../lib/formatOperationError";
@@ -29,9 +29,11 @@ export type Selection = { kind: "file"; id: string; treeId: string } | null;
 export function DetailsPanel({
   treeId,
   selection,
+  selectedFile,
 }: {
   treeId: string;
   selection: Selection;
+  selectedFile?: ListedFileInfo;
 }) {
   const { storage, accountSignal } = useStorage();
   const [fileDetails, setFileDetails] = useState<FileDetails | null>(null);
@@ -83,6 +85,20 @@ export function DetailsPanel({
     setLoading(true);
     try {
       if (showingFile && activeSelection) {
+        if (selectedFile && selectedFile.id === activeSelection.id) {
+          setFileDetails({
+            ownerUserId: selectedFile.ownerUserId,
+            name: selectedFile.name,
+            mimetype: selectedFile.mimetype ?? null,
+            size: selectedFile.size ?? null,
+            createdAt: selectedFile.createdAt ?? null,
+            updatedAt: selectedFile.updatedAt ?? null,
+          });
+          setVaultDetails(null);
+          setError(null);
+          setLoading(false);
+          return;
+        }
         const details = await withAccountSignal(accountSignal, () =>
           core.getFileDetails(storage, treeId, activeSelection.id, {
             signal: accountSignal ?? undefined,
@@ -108,7 +124,7 @@ export function DetailsPanel({
     } finally {
       if (isCurrent()) setLoading(false);
     }
-  }, [storage, treeId, activeSelection, selectionKey, showingFile, accountSignal]);
+  }, [storage, treeId, activeSelection, selectedFile, selectionKey, showingFile, accountSignal]);
 
   useEffect(() => observeStorage(storage, refresh, treeId), [storage, refresh, treeId]);
 

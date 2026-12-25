@@ -1,5 +1,6 @@
-import { clearPendingUpload, loadPendingUploads } from "./pendingUploads";
+import { clearPendingUpload, clearPendingUploadsForTarget, loadPendingUploads } from "./pendingUploads";
 import { backedUpMutation, settleBackupTargets, backupTargetKey, type BackupTarget, StorageError, type TeleCryptIOStorage } from "@telecrypt-io/storage";
+import type { Session } from "./session";
 
 type Target = BackupTarget;
 interface PendingBackup {
@@ -146,12 +147,92 @@ export async function settleKeyBackupBeforeLogout(storage: TeleCryptIOStorage): 
   }
 }
 
+export function hasPersistedPendingBackups(
+  account: Pick<Session, "homeserver" | "userId" | "deviceId">,
+): boolean {
+  const key = `telecrypt-io-ui:pending-key-backups:${JSON.stringify([
+    account.homeserver, account.userId, account.deviceId,
+  ])}`;
+  if (parseTargets(localStorage.getItem(key) ?? sessionStorage.getItem(key)).length > 0) {
+    return true;
+  }
+  try {
+    return loadPendingUploads(account).some((receipt) => Boolean(receipt.fileId) || receipt.status === "backup-pending");
+  } catch {
+    return true;
+  }
+}
+
+export async function hasPersistedUnconfirmedKeySafe(
+  account: Pick<Session, "userId" | "deviceId">,
+): Promise<boolean> {
+  if (typeof indexedDB === "undefined") return false;
+  const dbName = `telecrypt-io-storage::${account.userId}::${account.deviceId}::key-safe`;
+  return new Promise<boolean>((resolve) => {
+    let createdFresh = false;
+    const req = indexedDB.open(dbName, 1);
+    req.onupgradeneeded = () => {
+      createdFresh = true;
+      if (!req.result.objectStoreNames.contains("state")) {
+        req.result.createObjectStore("state");
+      }
+    };
+    req.onerror = () => resolve(true);
+    req.onblocked = () => resolve(true);
+    req.onsuccess = () => {
+      const db = req.result;
+      if (createdFresh) {
+        db.close();
+        try {
+          indexedDB.deleteDatabase(dbName);
+        } catch {
+          // Ignore best-effort cleanup of empty probe DB.
+        }
+        resolve(false);
+        return;
+      }
+      try {
+        const tx = db.transaction("state", "readonly");
+        const getReq = tx.objectStore("state").get("setup");
+        tx.oncomplete = () => {
+          const val = getReq.result as { recoveryKey?: unknown } | undefined;
+          db.close();
+          resolve(typeof val?.recoveryKey === "string" && val.recoveryKey.length > 0);
+        };
+        tx.onerror = () => {
+          db.close();
+          resolve(true);
+        };
+        tx.onabort = () => {
+          db.close();
+          resolve(true);
+        };
+      } catch {
+        db.close();
+        resolve(true);
+      }
+    };
+  });
+}
+
 export function forgetDeletedBackup(storage: TeleCryptIOStorage, treeId: string, fileId?: string): void {
   const value = state(storage);
   for (const [key, target] of value.targets) {
-    if (target.treeId === treeId && target.fileId === fileId) value.targets.delete(key);
+    if (target.treeId === treeId && (fileId === undefined || target.fileId === fileId)) {
+      value.targets.delete(key);
+    }
   }
   persist(value);
+  const client = storage.getClient();
+  const homeserver = client.getHomeserverUrl?.();
+  const userId = client.getUserId?.();
+  if (homeserver && userId) {
+    try {
+      clearPendingUploadsForTarget({ homeserver, userId }, treeId, fileId);
+    } catch {
+      // Corrupt receipt storage is surfaced by FileManager.
+    }
+  }
 }
 
 export function stopBackupTracking(storage: TeleCryptIOStorage): void {

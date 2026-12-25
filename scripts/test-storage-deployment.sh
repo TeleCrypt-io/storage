@@ -73,6 +73,7 @@ grep -Fx 'metadata_source_ref=stage' <<<"$push_selection" >/dev/null
 fixture="$work/source"
 mkdir -p "$fixture/scripts"
 cp "$root/scripts/render-deployment.mjs" \
+  "$root/scripts/csp.mjs" \
   "$root/public-assets.json" "$fixture/scripts/"
 # The renderer reads public-assets.json from the checkout root.
 mv "$fixture/scripts/public-assets.json" "$fixture/public-assets.json"

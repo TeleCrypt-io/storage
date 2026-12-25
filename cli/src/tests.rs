@@ -230,9 +230,9 @@ fn recovery_logout_guard_and_receipt_lifecycle() {
             },
         )
         .unwrap();
-    let e = session::logout_guard(&profile, false).unwrap_err();
+    let e = session::logout_guard(&profile, false, false).unwrap_err();
     assert!(!e.to_string().contains("never-print-me"));
-    assert!(session::logout_guard(&profile, true).is_ok());
+    assert!(session::logout_guard(&profile, true, false).is_ok());
     let mut receipt = UploadReceipt {
         name: "upload-test.json".into(),
         vault_id: "!vault:example.test".into(),
@@ -242,13 +242,15 @@ fn recovery_logout_guard_and_receipt_lifecycle() {
         outcome: "media-uploaded".into(),
     };
     profile.write(&receipt.name, &receipt).unwrap();
-    assert!(session::logout_guard(&profile, true).is_err());
+    assert!(session::logout_guard(&profile, true, false).is_err());
+    // Explicit --abandon-inaccessible-uploads allows logout without deleting remote media.
+    assert!(session::logout_guard(&profile, true, true).is_ok());
     files::settled_receipts(&profile).unwrap();
     assert_eq!(files::receipts(&profile).unwrap().len(), 1);
     receipt.outcome = "event-acknowledged-backup-pending".into();
     profile.write(&receipt.name, &receipt).unwrap();
     // Backup-pending receipts must not deadlock logout_guard (prepare_logout settles them).
-    assert!(session::logout_guard(&profile, true).is_ok());
+    assert!(session::logout_guard(&profile, true, false).is_ok());
     files::settled_receipts(&profile).unwrap();
     assert!(files::receipts(&profile).unwrap().is_empty());
 }
@@ -392,7 +394,9 @@ async fn logout_fallback_refresh_and_cleanup_marker() {
             &json!({"ready":false,"pending":{"key":"secret","key_id":"key","content":{}}}),
         )
         .unwrap();
-    session::prepare_logout(&profile, false).await.unwrap();
+    session::prepare_logout(&profile, false, false)
+        .await
+        .unwrap();
     assert!(profile.read::<Value>("session.json").unwrap().is_none());
 }
 
@@ -884,7 +888,7 @@ async fn serve_sent_history(server: &MockServer) -> Vec<Value> {
 
 #[tokio::test]
 async fn native_sqlite_encrypted_room_file_lifecycle() {
-    let (tmp, server, opened) = sdk_fixture().await;
+    let (tmp, server, mut opened) = sdk_fixture().await;
     let vault = vault::room(&opened, "!vault:example.test", false)
         .await
         .unwrap();
@@ -892,7 +896,7 @@ async fn native_sqlite_encrypted_room_file_lifecycle() {
     let source = tmp.path().join("source.txt");
     fs::write(&source, b"native upstream encrypted data").unwrap();
     let result = files::upload(
-        &opened,
+        &mut opened,
         "!vault:example.test",
         &source,
         Some("docs/2026/report.txt"),
@@ -932,12 +936,12 @@ async fn native_sqlite_encrypted_room_file_lifecycle() {
         .mount(&server)
         .await;
     let dest = tmp.path().join("download.txt");
-    files::download(&opened, "!vault:example.test", "$sent0", &dest)
+    files::download(&mut opened, "!vault:example.test", "$sent0", &dest)
         .await
         .unwrap();
     assert_eq!(fs::read(&dest).unwrap(), b"native upstream encrypted data");
     assert!(
-        files::download(&opened, "!vault:example.test", "$sent0", &dest)
+        files::download(&mut opened, "!vault:example.test", "$sent0", &dest)
             .await
             .is_err()
     );
@@ -952,7 +956,7 @@ async fn native_sqlite_encrypted_room_file_lifecycle() {
     let saved_session = opened.session.clone();
     opened.close().await.unwrap();
     let client = restored_client(&saved_profile, &saved_session).await;
-    let opened = Opened {
+    let mut opened = Opened {
         client,
         http: oidc::http().unwrap(),
         media_http: oidc::media_http().unwrap(),
@@ -971,7 +975,7 @@ async fn native_sqlite_encrypted_room_file_lifecycle() {
         .mount(&server)
         .await;
     assert!(
-        files::delete(&opened, "!vault:example.test", "$sent0")
+        files::delete(&mut opened, "!vault:example.test", "$sent0")
             .await
             .is_err()
     );
@@ -989,7 +993,7 @@ async fn native_sqlite_encrypted_room_file_lifecycle() {
         .with_priority(1)
         .mount(&server)
         .await;
-    files::delete(&opened, "!vault:example.test", "$sent0")
+    files::delete(&mut opened, "!vault:example.test", "$sent0")
         .await
         .unwrap();
     let requests = server.received_requests().await.unwrap();
@@ -1013,7 +1017,7 @@ async fn native_sqlite_encrypted_room_file_lifecycle() {
 
 #[tokio::test]
 async fn failed_upload_receipt_cleanup_retained_until_confirmed() {
-    let (tmp, server, opened) = sdk_fixture().await;
+    let (tmp, server, mut opened) = sdk_fixture().await;
     let source = tmp.path().join("file");
     fs::write(&source, b"data").unwrap();
     Mock::given(method("PUT"))
@@ -1027,7 +1031,7 @@ async fn failed_upload_receipt_cleanup_retained_until_confirmed() {
         .respond_with(ResponseTemplate::new(403).set_body_json(json!({"errcode":"M_FORBIDDEN"})))
         .mount(&server)
         .await;
-    let error = files::upload(&opened, "!vault:example.test", &source, None)
+    let error = files::upload(&mut opened, "!vault:example.test", &source, None)
         .await
         .unwrap_err();
     assert_eq!(error.details["code"], "UPLOAD_PARTIAL");
@@ -1040,7 +1044,7 @@ async fn failed_upload_receipt_cleanup_retained_until_confirmed() {
         .mount(&server)
         .await;
     assert!(
-        files::cleanup(&opened, "!vault:example.test", "media", None)
+        files::cleanup(&mut opened, "!vault:example.test", "media", None)
             .await
             .is_err()
     );
@@ -1054,7 +1058,7 @@ async fn failed_upload_receipt_cleanup_retained_until_confirmed() {
         .with_priority(1)
         .mount(&server)
         .await;
-    files::cleanup(&opened, "!vault:example.test", "media", None)
+    files::cleanup(&mut opened, "!vault:example.test", "media", None)
         .await
         .unwrap();
     assert!(files::receipts(&opened.profile).unwrap().is_empty());
@@ -1271,7 +1275,7 @@ async fn native_key_safe_setup_resume_confirm_and_restore() {
     let pending = keysafe::local(&opened.profile).unwrap().pending.unwrap();
     assert_eq!(fs::read_to_string(&first).unwrap().trim(), pending.key);
     assert!(!pending.key_id.is_empty());
-    assert!(session::logout_guard(&opened.profile, false).is_err());
+    assert!(session::logout_guard(&opened.profile, false, false).is_err());
     let ks_signing = key_store.clone();
     Mock::given(method("POST"))
         .and(path("/_matrix/client/v3/keys/device_signing/upload"))
@@ -1408,7 +1412,11 @@ async fn cleanup_failure_retains_remote_logout_marker_without_reusing_tokens() {
         fs::Permissions::from_mode(0o644),
     )
     .unwrap();
-    assert!(session::prepare_logout(&profile, false).await.is_err());
+    assert!(
+        session::prepare_logout(&profile, false, false)
+            .await
+            .is_err()
+    );
     assert!(
         profile.read::<Value>("logout.json").unwrap().unwrap()["remoteDone"]
             .as_bool()
@@ -1419,7 +1427,11 @@ async fn cleanup_failure_retains_remote_logout_marker_without_reusing_tokens() {
         fs::Permissions::from_mode(0o600),
     )
     .unwrap();
-    assert!(!session::prepare_logout(&profile, false).await.unwrap());
+    assert!(
+        !session::prepare_logout(&profile, false, false)
+            .await
+            .unwrap()
+    );
     assert!(profile.read::<Value>("logout.json").unwrap().is_none());
 }
 
@@ -1764,7 +1776,7 @@ async fn single_room_vault_creation_invites_roles_and_empty_deletion() {
 
 #[tokio::test]
 async fn committed_upload_retains_receipt_until_key_backup_recovers() {
-    let (tmp, server, opened) = sdk_fixture().await;
+    let (tmp, server, mut opened) = sdk_fixture().await;
     let source = tmp.path().join("file");
     fs::write(&source, b"private data").unwrap();
     Mock::given(method("PUT"))
@@ -1776,7 +1788,7 @@ async fn committed_upload_retains_receipt_until_key_backup_recovers() {
         .with_priority(2)
         .mount(&server)
         .await;
-    let error = files::upload(&opened, "!vault:example.test", &source, None)
+    let error = files::upload(&mut opened, "!vault:example.test", &source, None)
         .await
         .unwrap_err();
     assert_eq!(
@@ -1785,7 +1797,7 @@ async fn committed_upload_retains_receipt_until_key_backup_recovers() {
     );
     assert_eq!(error.details["uploadReceipt"]["eventId"], "$sent0");
     // Backup-pending receipts must not deadlock logout_guard; settlement retries backup and fails while backup is down.
-    assert!(session::logout_guard(&opened.profile, true).is_ok());
+    assert!(session::logout_guard(&opened.profile, true, false).is_ok());
     assert!(opened.settle().await.is_err());
     assert_eq!(files::receipts(&opened.profile).unwrap().len(), 1);
     assert!(
@@ -1929,12 +1941,17 @@ async fn register_rejects_full_mxid_over_255_bytes() {
 
 #[tokio::test]
 async fn delete_rejects_demoted_viewer_before_touching_physical_media() {
-    let (tmp, server, opened) = sdk_fixture().await;
+    let (tmp, server, mut opened) = sdk_fixture().await;
     let source = tmp.path().join("blob");
     fs::write(&source, b"secret").unwrap();
-    let uploaded = files::upload(&opened, "!vault:example.test", &source, Some("report.pdf"))
-        .await
-        .unwrap();
+    let uploaded = files::upload(
+        &mut opened,
+        "!vault:example.test",
+        &source,
+        Some("report.pdf"),
+    )
+    .await
+    .unwrap();
     assert_eq!(uploaded["mimetype"], "application/pdf");
     let event_id = uploaded["id"].as_str().unwrap().to_owned();
     let chunk = serve_sent_history(&server).await;
@@ -1983,9 +2000,22 @@ async fn delete_rejects_demoted_viewer_before_touching_physical_media() {
         .expect(0)
         .mount(&server)
         .await;
-    let err = files::delete(&opened, "!vault:example.test", &event_id)
+    let err = files::delete(&mut opened, "!vault:example.test", &event_id)
         .await
         .unwrap_err();
     assert_eq!(err.details["code"], "M_FORBIDDEN");
     opened.close().await.unwrap();
+}
+
+#[test]
+fn context_preserves_sanitized_underlying_cause_without_leaking_secrets() {
+    let raw: std::result::Result<(), &str> =
+        Err("request to https://user:pw@example.test/api?token=secret123 failed: Bearer tok_abc");
+    let err = raw.context("operation failed").unwrap_err();
+    assert_eq!(err.to_string(), "operation failed");
+    let cause = err.details["cause"].as_str().unwrap();
+    assert!(cause.contains("https://example.test/api"), "{cause}");
+    assert!(!cause.contains("pw"), "{cause}");
+    assert!(!cause.contains("secret123"), "{cause}");
+    assert!(!cause.contains("tok_abc"), "{cause}");
 }

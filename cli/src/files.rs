@@ -152,7 +152,57 @@ pub fn attachment(name: &str, mimetype: &str, size: usize, file: Value) -> Resul
     )
 }
 
-pub async fn upload(opened: &Opened, id: &str, path: &Path, name: Option<&str>) -> Result<Value> {
+async fn delete_media_with_refresh(opened: &mut Opened, media: &str) -> Result<()> {
+    match media::delete(&opened.http, &opened.session, media).await {
+        Err(err) if err.details["code"] == "M_UNKNOWN_TOKEN" => {
+            opened.refresh_for_retry().await?;
+            media::delete(&opened.http, &opened.session, media).await
+        }
+        other => other,
+    }
+}
+
+async fn upload_media_with_refresh(
+    opened: &mut Opened,
+    mxc_uri: &str,
+    ciphertext: Vec<u8>,
+) -> Result<()> {
+    match media::upload(
+        &opened.media_http,
+        &opened.session,
+        mxc_uri,
+        ciphertext.clone(),
+    )
+    .await
+    {
+        Err(err) if err.details["code"] == "M_UNKNOWN_TOKEN" => {
+            opened.refresh_for_retry().await?;
+            media::upload(&opened.media_http, &opened.session, mxc_uri, ciphertext).await
+        }
+        other => other,
+    }
+}
+
+async fn download_media_with_refresh(
+    opened: &mut Opened,
+    mxc_uri: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>> {
+    match media::download(&opened.media_http, &opened.session, mxc_uri, max_bytes).await {
+        Err(err) if err.details["code"] == "M_UNKNOWN_TOKEN" => {
+            opened.refresh_for_retry().await?;
+            media::download(&opened.media_http, &opened.session, mxc_uri, max_bytes).await
+        }
+        other => other,
+    }
+}
+
+pub async fn upload(
+    opened: &mut Opened,
+    id: &str,
+    path: &Path,
+    name: Option<&str>,
+) -> Result<Value> {
     let existing = receipts(&opened.profile)?;
     if existing
         .iter()
@@ -171,7 +221,7 @@ pub async fn upload(opened: &Opened, id: &str, path: &Path, name: Option<&str>) 
         .or_else(|| path.file_name().and_then(|s| s.to_str()).map(str::to_owned))
         .ok_or_else(|| Error::new("upload filename is not valid UTF-8; use --name"))?;
     validate_path(&name)?;
-    let room = vault::room(opened, id, false).await?;
+    let mut room = vault::room(opened, id, false).await?;
     let (ciphertext, mut info) = encrypt(&data)?;
     let transaction_id = oidc::random_id(24)?;
     let preallocated = opened
@@ -193,15 +243,8 @@ pub async fn upload(opened: &Opened, id: &str, path: &Path, name: Option<&str>) 
         .write(&receipt.name, &receipt)
         .map_err(|e| receipt_error(e, &receipt))?;
     // Persist the URI before sending any bytes so an interrupted PUT can be cleaned.
-    if let Err(error) = media::upload(
-        &opened.media_http,
-        &opened.session,
-        &receipt.media_id,
-        ciphertext,
-    )
-    .await
-    {
-        if media::delete(&opened.http, &opened.session, &receipt.media_id)
+    if let Err(error) = upload_media_with_refresh(opened, &receipt.media_id, ciphertext).await {
+        if delete_media_with_refresh(opened, &receipt.media_id)
             .await
             .is_ok()
         {
@@ -216,6 +259,10 @@ pub async fn upload(opened: &Opened, id: &str, path: &Path, name: Option<&str>) 
     let result = async {
         receipt.outcome = "media-uploaded".into();
         opened.profile.write(&receipt.name, &receipt)?;
+        // Refresh session before sending metadata if a long upload approached token expiry.
+        if opened.refresh_if_needed().await? {
+            room = vault::room(opened, id, false).await?;
+        }
         info["url"] = json!(receipt.media_id);
         let mimetype = mime_guess::from_path(&name)
             .first()
@@ -463,27 +510,41 @@ async fn find(room: &Room, id: &str) -> Result<FileEntry> {
         .ok_or_else(|| Error::new("active encrypted file not found in this vault"))
 }
 
+pub fn count_undecryptable_events(events: &[Event]) -> usize {
+    let redacted = redacted_ids(events);
+    events
+        .iter()
+        .filter(|e| {
+            e.raw["event_id"]
+                .as_str()
+                .is_none_or(|id| !redacted.contains(id))
+                && e.raw["type"] == "m.room.encrypted"
+                && e.raw["content"]["ciphertext"].is_string()
+        })
+        .count()
+}
+
 pub async fn list(opened: &Opened, id: &str) -> Result<Value> {
-    let files: Vec<_> = active_files(&vault::room(opened, id, false).await?)
-        .await?
+    let events = history(&vault::room(opened, id, false).await?).await?;
+    let undecryptable = count_undecryptable_events(&events);
+    let files: Vec<_> = fold_events(&events)?
         .iter()
         .map(FileEntry::summary)
         .collect();
-    Ok(json!({"files":files}))
+    if undecryptable > 0 {
+        Ok(json!({"files": files, "undecryptableCount": undecryptable}))
+    } else {
+        Ok(json!({"files": files}))
+    }
 }
 
-pub async fn download(opened: &Opened, id: &str, file_id: &str, dest: &Path) -> Result<Value> {
+pub async fn download(opened: &mut Opened, id: &str, file_id: &str, dest: &Path) -> Result<Value> {
     if fs::symlink_metadata(dest).is_ok() {
         return Err(Error::new("download destination already exists"));
     }
     let file = find(&vault::room(opened, id, false).await?, file_id).await?;
-    let encrypted = media::download(
-        &opened.media_http,
-        &opened.session,
-        file.media()?,
-        MAX_UPLOAD,
-    )
-    .await?;
+    let media_uri = file.media()?.to_owned();
+    let encrypted = download_media_with_refresh(opened, &media_uri, MAX_UPLOAD).await?;
     let bytes = decrypt(&encrypted, &file.content["file"])?;
     if bytes.len() as u64 > MAX_UPLOAD {
         return Err(Error::code(
@@ -572,7 +633,7 @@ async fn require_own_redaction_permission(opened: &Opened, room: &Room) -> Resul
     Ok(())
 }
 
-pub async fn delete(opened: &Opened, id: &str, file_id: &str) -> Result<Value> {
+pub async fn delete(opened: &mut Opened, id: &str, file_id: &str) -> Result<Value> {
     let room = vault::room(opened, id, false).await?;
     let file = find(&room, file_id).await?;
     if Some(&file.sender) != opened.session.user_id.as_ref() {
@@ -582,21 +643,25 @@ pub async fn delete(opened: &Opened, id: &str, file_id: &str) -> Result<Value> {
         ));
     }
     require_own_redaction_permission(opened, &room).await?;
-    media::delete(&opened.http, &opened.session, file.media()?).await?;
+    let media_uri = file.media()?.to_owned();
+    delete_media_with_refresh(opened, &media_uri).await?;
+    let room = vault::room(opened, id, false).await?;
+    // Redact rename replacements BEFORE the authoritative original event so any
+    // transient failure remains cleanly retryable via `file delete`.
     let result: Result<()> = async {
-        redact(&room, file_id).await?;
         for event in &file.replacements {
             redact(&room, event).await?;
         }
+        redact(&room, file_id).await?;
         Ok(())
     }
     .await;
-    result.map_err(|e| Error::partial(&e.to_string(), json!({"code":"MUTATION_PARTIAL","outcome":"media-deleted-redaction-pending","vaultId":id,"mediaId":file.media().unwrap_or_default(),"eventId":file_id})))?;
+    result.map_err(|e| Error::partial(&e.to_string(), json!({"code":"MUTATION_PARTIAL","outcome":"media-deleted-redaction-pending","vaultId":id,"mediaId":media_uri,"eventId":file_id})))?;
     Ok(json!({"id":file_id,"deleted":true}))
 }
 
 pub async fn cleanup(
-    opened: &Opened,
+    opened: &mut Opened,
     id: &str,
     media_id: &str,
     event_id: Option<&str>,
@@ -615,6 +680,11 @@ pub async fn cleanup(
         .collect();
     let events = history(&room).await?;
     let redacted = redacted_ids(&events);
+    if count_undecryptable_events(&events) > 0 {
+        return Err(Error::new(
+            "room history contains undecryptable events; restore room keys before cleaning up upload",
+        ));
+    }
     let mut redact_ids: HashSet<String> = HashSet::new();
     for receipt in &saved {
         if let Some(event) = &receipt.event_id {
@@ -675,7 +745,8 @@ pub async fn cleanup(
     if !to_redact.is_empty() {
         require_own_redaction_permission(opened, &room).await?;
     }
-    media::delete(&opened.http, &opened.session, media_id).await?;
+    delete_media_with_refresh(opened, media_id).await?;
+    let room = vault::room(opened, id, false).await?;
     for event in to_redact {
         redact(&room, event).await.map_err(|e| {
             Error::partial(

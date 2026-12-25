@@ -213,7 +213,7 @@ podman run --rm \
 podman_remove_container_if_present "$PROXY"
 echo "==> starting front door ($PROXY) on :8008"
 podman run -d --name "$PROXY" --network "$NET" \
-  -p 8008:8008 -p 8081:8081 \
+  -p 127.0.0.1:8008:8008 -p 127.0.0.1:8081:8081 \
   -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro,Z" \
   "$PROXY_IMG"
 

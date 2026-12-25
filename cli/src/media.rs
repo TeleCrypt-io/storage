@@ -46,6 +46,10 @@ pub async fn delete(client: &Client, session: &Session, media: &str) -> Result<(
     let data: serde_json::Value = response.json().await.unwrap_or_default();
     match (status, data["errcode"].as_str()) {
         (404, Some("M_NOT_FOUND")) => Ok(()),
+        (401, Some("M_UNKNOWN_TOKEN")) => Err(Error::code(
+            "Matrix access token expired (HTTP 401)",
+            "M_UNKNOWN_TOKEN",
+        )),
         (400, _) => Err(Error::code(
             "owner media deletion rejected an invalid media ID (HTTP 400)",
             "M_INVALID_PARAM",
@@ -87,10 +91,22 @@ pub async fn upload(
     if !response.status().is_success() {
         let status = response.status().as_u16();
         let data: serde_json::Value = response.json().await.unwrap_or_default();
+        if status == 401 && data["errcode"].as_str() == Some("M_UNKNOWN_TOKEN") {
+            return Err(Error::code(
+                "Matrix access token expired (HTTP 401)",
+                "M_UNKNOWN_TOKEN",
+            ));
+        }
         if status == 413 || data["errcode"].as_str() == Some("M_TOO_LARGE") {
             return Err(Error::code(
                 "media upload failed (HTTP 413, M_TOO_LARGE)",
                 "M_TOO_LARGE",
+            ));
+        }
+        if status == 429 || data["errcode"].as_str() == Some("M_LIMIT_EXCEEDED") {
+            return Err(Error::code(
+                "media upload rate limited (HTTP 429, M_LIMIT_EXCEEDED)",
+                "M_LIMIT_EXCEEDED",
             ));
         }
         return Err(Error::new(format!("media upload failed (HTTP {status})")));
@@ -117,9 +133,16 @@ pub async fn download(
         .await
         .context("cannot download encrypted media")?;
     if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let data: serde_json::Value = response.json().await.unwrap_or_default();
+        if status == 401 && data["errcode"].as_str() == Some("M_UNKNOWN_TOKEN") {
+            return Err(Error::code(
+                "Matrix access token expired (HTTP 401)",
+                "M_UNKNOWN_TOKEN",
+            ));
+        }
         return Err(Error::new(format!(
-            "cannot download encrypted media (HTTP {})",
-            response.status().as_u16()
+            "cannot download encrypted media (HTTP {status})"
         )));
     }
     if let Some(len) = response.content_length()

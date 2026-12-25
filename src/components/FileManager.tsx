@@ -2,7 +2,7 @@ import { observeStorage } from "../lib/observeStorage";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useStorage } from "../context/StorageContext";
 import * as core from "../lib/core";
-import type { TreeActionCapabilities, VaultInfo } from "../lib/core";
+import type { ListedFileInfo, TreeActionCapabilities, VaultInfo } from "../lib/core";
 import { formatOperationError } from "../lib/formatOperationError";
 import { withAccountSignal } from "../lib/accountOperation";
 import {
@@ -48,6 +48,7 @@ export function FileManager() {
     null,
   );
   const [selection, setSelection] = useState<Selection>(null);
+  const [vaultFiles, setVaultFiles] = useState<ListedFileInfo[] | null>(null);
   const storageRef = useRef<typeof storage>(null);
   const storageGenerationRef = useRef(0);
   const refreshRequestRef = useRef(0);
@@ -74,6 +75,7 @@ export function FileManager() {
     setInvites(null);
     setRootVault(null);
     setSelection(null);
+    setVaultFiles(null);
     setSidebarRenaming(null);
     setError(null);
     setRefreshError(null);
@@ -172,6 +174,15 @@ export function FileManager() {
         }
         return;
       }
+      if (reconciled.status === "uncertain") {
+        savePendingUpload(session, reconciled);
+        if (isCurrentStorage(expectedStorage, generation)) {
+          setCleanupError(
+            "Could not confirm whether this upload finished on the server because the vault is unavailable or has undecryptable events. Media was kept; restore access or check your Decryption Key Safe before retrying cleanup.",
+          );
+        }
+        return;
+      }
       await withAccountSignal(accountSignal, () => core.cleanupFileUpload(
         expectedStorage, target.treeId, target.mediaId, undefined,
         { signal: accountSignal ?? undefined },
@@ -231,6 +242,7 @@ export function FileManager() {
     rootVaultRef.current = null;
     setRootVault(null);
     setSelection(null);
+    setVaultFiles(null);
     setSidebarRenaming(null);
   }, []);
 
@@ -297,6 +309,7 @@ export function FileManager() {
     rootVaultRef.current = vault;
     setRootVault(vault);
     setSelection(null);
+    setVaultFiles(null);
   }
 
   function handleVaultRenamed(vaultId: string, name: string) {
@@ -384,6 +397,20 @@ export function FileManager() {
       !isCurrentStorage(expectedStorage, generation) ||
       mutationInflightRef.current
     ) return;
+    let hasVaultPendingUploads = pendingUploads.some((item) => item.treeId === vault.id);
+    if (!hasVaultPendingUploads && session) {
+      try {
+        hasVaultPendingUploads = loadPendingUploads(session).some(
+          (item) => item.treeId === vault.id && isCleanupPendingUpload(item),
+        );
+      } catch {
+        hasVaultPendingUploads = true;
+      }
+    }
+    if (hasVaultPendingUploads) {
+      setError("Pending uploads remain for this vault. Clean them up before deleting the vault.");
+      return;
+    }
     if (!confirm(`Delete empty vault "${vault.name}"? Delete its files first.`)) return;
     mutationInflightRef.current = true;
     setBusy(true);
@@ -635,6 +662,7 @@ export function FileManager() {
             vault={rootVault}
             onNavUp={clearSelectedRoot}
             onPartialUpload={handlePartialUpload}
+            onFilesLoaded={setVaultFiles}
             selection={selection}
             onSelect={setSelection}
           />
@@ -642,7 +670,15 @@ export function FileManager() {
       </section>
 
       {rootVault && (
-        <DetailsPanel treeId={rootVault.id} selection={selection} />
+        <DetailsPanel
+          treeId={rootVault.id}
+          selection={selection}
+          selectedFile={
+            selection?.kind === "file" && selection.treeId === rootVault.id
+              ? vaultFiles?.find((f) => f.id === selection.id)
+              : undefined
+          }
+        />
       )}
     </div>
   );

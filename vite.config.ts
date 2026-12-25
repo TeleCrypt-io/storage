@@ -1,41 +1,29 @@
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import publicAssets from "./public-assets.json" with { type: "json" };
+import { buildContentSecurityPolicy } from "./scripts/csp.mjs";
 
 const deploymentCspPlaceholder = "__TELECRYPT_DEPLOYMENT_CSP__";
+const publicAssetOriginPlaceholder = "__TELECRYPT_PUBLIC_ASSET_ORIGIN__";
 const developmentConnectSources = ["'self'", "http://localhost:*", "ws://localhost:*"];
-
-const baseCspDirectives = [
-  "default-src 'none'",
-  "base-uri 'none'",
-  "object-src 'none'",
-  "script-src 'self' 'wasm-unsafe-eval'",
-  "style-src 'self'",
-  "img-src 'self' __TELECRYPT_PUBLIC_ASSET_ORIGIN__",
-  "form-action 'self'",
-];
 
 export function contentSecurityPolicy(
   connectSources: readonly string[],
 ): string {
-  const directives = [
-    ...baseCspDirectives,
-    `connect-src ${connectSources.join(" ")}`,
-  ];
-  return directives.join("; ");
+  return buildContentSecurityPolicy(publicAssetOriginPlaceholder, connectSources);
 }
 
 function securityPolicyPlugin(): Plugin {
   return {
     name: "storage-security-policy",
     transformIndexHtml(html: string, context: { server?: unknown }) {
-      const connectSources = context.server
-        ? developmentConnectSources
-        : ["'self'"];
-      const policy = context.server
-        ? contentSecurityPolicy(connectSources).replaceAll("__TELECRYPT_PUBLIC_ASSET_ORIGIN__", publicAssets.origin)
-        : deploymentCspPlaceholder;
-      return html.replaceAll(deploymentCspPlaceholder, policy);
+      if (!context.server) {
+        return html;
+      }
+      const policy = buildContentSecurityPolicy(publicAssets.origin, developmentConnectSources);
+      return html
+        .replaceAll(deploymentCspPlaceholder, policy)
+        .replaceAll(publicAssetOriginPlaceholder, publicAssets.origin);
     },
   };
 }

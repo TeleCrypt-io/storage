@@ -5,6 +5,7 @@ import { EventType, MatrixError, type MatrixClient } from "matrix-js-sdk";
 import {
   TeleCryptIOStorage,
   withMatrixMutationAbort,
+  withTreeMutation,
   type UploadReceipt,
   type UploadReceiptWriter,
 } from "../TeleCryptIOStorage.js";
@@ -42,6 +43,10 @@ import type {
 export interface OperationOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
+}
+
+export interface ListFilesOptions extends OperationOptions {
+  onUndecryptable?: (count: number) => void;
 }
 
 export interface UploadFileOptions extends OperationOptions {
@@ -157,11 +162,21 @@ export function getTreeActionCapabilities(storage: TeleCryptIOStorage, vaultId: 
   const myLevel = powerLevelForUser(client, vaultId, userId);
   const inviteLevel = (pl?.invite as number | undefined) ?? 100;
   const kickLevel = (pl?.kick as number | undefined) ?? 100;
+  let canKickAllOthers = myLevel >= kickLevel;
+  if (canKickAllOthers && typeof room.getMembersWithMembership === "function") {
+    const others = [
+      ...room.getMembersWithMembership("join"),
+      ...room.getMembersWithMembership("invite"),
+    ].filter((m) => m.userId !== userId);
+    if (others.some((m) => m.powerLevel >= myLevel)) {
+      canKickAllOthers = false;
+    }
+  }
   return {
     renameTree: canRename,
     uploadFile: canSendMessage,
     renameFile: canSendMessage,
-    deleteTree: myLevel >= kickLevel,
+    deleteTree: canKickAllOthers,
     inviteMembers: myLevel >= inviteLevel,
   };
 }
@@ -260,39 +275,49 @@ export async function deleteVault(
     const self = client.getUserId();
     if (!self) throw new StorageError("Matrix user identity is unavailable");
 
-    try {
-      await storage.assertVaultEmpty(vaultId, signal);
-    } catch (error) {
-      if (error instanceof StorageError && error.message.includes("nonempty vault")) {
-        throw new NonEmptyTreeError(vaultId);
-      }
-      throw error;
-    }
+    return withTreeMutation(client, async (s) => {
+      const checkEmpty = async () => {
+        try {
+          await storage.assertVaultEmpty(vaultId, s);
+        } catch (error) {
+          if (error instanceof StorageError && error.message.includes("nonempty vault")) {
+            throw new NonEmptyTreeError(vaultId);
+          }
+          throw error;
+        }
+      };
 
-    const members = await storage.listMembers(vaultId, { signal });
-    for (const member of members) {
-      if (member.userId === self) continue;
+      await checkEmpty();
+
+      const members = await storage.listMembers(vaultId, { signal: s });
+      for (const member of members) {
+        if (member.userId === self) continue;
+        try {
+          await withRateLimitRetry(
+            () => withMatrixMutationAbort(() => client.kick(vaultId, member.userId, "Vault deleted"), s, "kick member"),
+            s,
+          );
+        } catch (error) {
+          if (!isGoneError(error)) throw error;
+        }
+      }
+
+      // Re-verify emptiness after kicking members and right before leaving/forgetting.
+      await checkEmpty();
+
       try {
-        await withRateLimitRetry(
-          () => withMatrixMutationAbort(() => client.kick(vaultId, member.userId, "Vault deleted"), signal, "kick member"),
-          signal,
-        );
+        await withRateLimitRetry(() => withMatrixMutationAbort(() => client.leave(vaultId), s, "leave vault"), s);
       } catch (error) {
         if (!isGoneError(error)) throw error;
       }
-    }
-    try {
-      await withRateLimitRetry(() => withMatrixMutationAbort(() => client.leave(vaultId), signal, "leave vault"), signal);
-    } catch (error) {
-      if (!isGoneError(error)) throw error;
-    }
-    try {
-      await withRateLimitRetry(() => withMatrixMutationAbort(() => client.forget(vaultId), signal, "forget vault"), signal);
-    } catch (error) {
-      if (!isGoneError(error)) throw error;
-    }
-    client.store?.removeRoom(vaultId);
-    return { id: vaultId, deleted: true };
+      try {
+        await withRateLimitRetry(() => withMatrixMutationAbort(() => client.forget(vaultId), s, "forget vault"), s);
+      } catch (error) {
+        if (!isGoneError(error)) throw error;
+      }
+      client.store?.removeRoom(vaultId);
+      return { id: vaultId, deleted: true };
+    }, signal);
   });
 }
 
@@ -329,8 +354,18 @@ export async function declineInvite(
     validateMatrixRoomId(vaultId, "vault ID");
     const client = storage.getClient();
     const room = client.getRoom(vaultId);
-    if (room && !hasStorageVaultMarkersRoom(room)) {
-      throw new StorageError("room is not a TeleCrypt vault invite");
+    if (room) {
+      if (room.getMyMembership() !== "invite") {
+        throw new StorageError("room is not a pending vault invitation");
+      }
+      if (!hasStorageVaultMarkersRoom(room)) {
+        throw new StorageError("room is not a TeleCrypt vault invite");
+      }
+    } else {
+      const membership = await storage.getRoomMembership(vaultId, client.getUserId(), { ...options, signal });
+      if (membership !== "invite") {
+        throw new StorageError("room is not a pending vault invitation");
+      }
     }
     try {
       await withRateLimitRetry(() => withMatrixMutationAbort(() => client.leave(vaultId), signal, "decline invite"), signal);
@@ -350,7 +385,7 @@ export async function declineInvite(
 export async function listFiles(
   storage: TeleCryptIOStorage,
   vaultId: string,
-  options?: OperationOptions,
+  options?: ListFilesOptions,
 ): Promise<ListedFileInfo[]> {
   return withOperationTimeout(options, async (signal) => {
     await storage.keySafe.requireReady({ signal });
@@ -360,7 +395,7 @@ export async function listFiles(
     if (!room || !self) throw new StorageError("vault not found");
     const canSend = room.currentState.maySendEvent(EventType.RoomMessage, self);
     const canRedactOwn = room.currentState.maySendEvent(EventType.RoomRedaction, self);
-    const entries = await storage.listVaultFiles(vaultId, signal);
+    const entries = await storage.listVaultFiles(vaultId, signal, options?.onUndecryptable);
     return entries.map((entry) => ({
       id: entry.id,
       name: entry.path,
@@ -369,6 +404,8 @@ export async function listFiles(
       size: entry.size ?? undefined,
       canRename: canSend && entry.sender === self,
       canDelete: entry.sender === self && canRedactOwn,
+      createdAt: entry.createdTs ? new Date(entry.createdTs).toISOString() : null,
+      updatedAt: entry.updatedTs ? new Date(entry.updatedTs).toISOString() : null,
     }));
   });
 }
@@ -383,7 +420,12 @@ export async function uploadFile(
 ): Promise<UploadResult> {
   return withOperationTimeout(options, async (signal) => {
     await storage.keySafe.requireReady({ signal });
-    const data = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    const data =
+      bytes.buffer instanceof ArrayBuffer &&
+      bytes.byteOffset === 0 &&
+      bytes.byteLength === bytes.buffer.byteLength
+        ? bytes.buffer
+        : (bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
     const { eventId, receipt } = await storage.uploadVaultFile(
       vaultId,
       name,
@@ -479,15 +521,10 @@ export async function deleteFile(
     // Step 1: synchronous physical media deletion.
     await deleteOwnedMedia(client, mediaUri, signal);
 
-    // Step 2: redact authoritative original event FIRST, then rename replacements.
-    // Never swallow rename-replacement redaction errors silently.
+    // Step 2: redact rename replacements BEFORE the authoritative original event
+    // so a transient failure remains cleanly retryable via deleteFile.
     const completed: string[] = [mediaUri];
     try {
-      await withRateLimitRetry(
-        () => withMatrixMutationAbort(() => redactFile(client, vaultId, entry.id, signal), signal, "redact file"),
-        signal,
-      );
-      completed.push(entry.id);
       for (const replacementId of entry.replacementIds) {
         await withRateLimitRetry(
           () => withMatrixMutationAbort(() => redactFile(client, vaultId, replacementId, signal), signal, "redact rename"),
@@ -495,6 +532,11 @@ export async function deleteFile(
         );
         completed.push(replacementId);
       }
+      await withRateLimitRetry(
+        () => withMatrixMutationAbort(() => redactFile(client, vaultId, entry.id, signal), signal, "redact file"),
+        signal,
+      );
+      completed.push(entry.id);
     } catch (error) {
       throw new MutationPartialError("delete file", completed, "media deleted; event redaction incomplete", {
         cause: error,
@@ -552,34 +594,68 @@ export async function shareVault(
     await storage.keySafe.requireReady({ signal });
     validateMatrixRoomId(vaultId, "vault ID");
     validateMatrixUserId(userId);
+    if (!Object.prototype.hasOwnProperty.call(ROLE_LEVELS, role)) {
+      throw new StorageError("role must be viewer, editor, or owner");
+    }
     const client = storage.getClient();
     const room = storage.getVaultRoom(vaultId);
     if (!room || !isStorageVaultRoom(room)) throw new StorageError("vault not found");
 
     const membership = await storage.getRoomMembership(vaultId, userId, { ...options, signal });
+    // Validate reader Key Safe & cross-signing BEFORE mutating ban/role/invite state.
+    if (membership !== "join") {
+      const verifyHistory = await prepareReaderHistorySharing(client, userId);
+      await verifyHistory();
+    }
+    const completed: string[] = [];
     if (membership === "ban") {
       await withRateLimitRetry(
         () => withMatrixMutationAbort(() => client.unban(vaultId, userId), signal, "unban member"),
         signal,
       );
+      completed.push(`unban:${userId}`);
     }
-    if (membership !== "join") {
-      const verifyHistory = await prepareReaderHistorySharing(client, userId);
-      if (membership !== "invite") {
+    // Refresh room state so we inspect the true current power level before inviting.
+    await storage.refreshRoomState(vaultId, { ...options, signal });
+    const desiredLevel = ROLE_LEVELS[role];
+    const pl = room.currentState.getStateEvents(EventType.RoomPowerLevels, "")?.getContent();
+    const currentLevel =
+      (pl?.users as Record<string, number> | undefined)?.[userId] ??
+      (pl?.users_default as number | undefined) ??
+      0;
+    if (currentLevel !== desiredLevel) {
+      try {
+        await withRateLimitRetry(
+          () => withMatrixMutationAbort(() => client.setPowerLevel(vaultId, userId, desiredLevel), signal, "set role"),
+          signal,
+        );
+        completed.push(`role:${userId}=${role}`);
+      } catch (error) {
+        if (completed.length > 0) {
+          throw new MutationPartialError("share vault", completed, "member was unbanned before role update failed; retry sharing", {
+            cause: error,
+            treeId: vaultId,
+          });
+        }
+        throw error;
+      }
+    }
+    if (membership !== "join" && membership !== "invite") {
+      try {
         await withRateLimitRetry(
           () => withMatrixMutationAbort(() => client.invite(vaultId, userId), signal, "invite member"),
           signal,
         );
+        completed.push(`invite:${userId}`);
+      } catch (error) {
+        if (completed.length > 0) {
+          throw new MutationPartialError("share vault", completed, "participant role was updated before invitation failed; retry sharing", {
+            cause: error,
+            treeId: vaultId,
+          });
+        }
+        throw error;
       }
-      await verifyHistory();
-    }
-    const desiredLevel = ROLE_LEVELS[role];
-    const currentLevel = powerLevelForUser(client, vaultId, userId);
-    if (currentLevel !== desiredLevel) {
-      await withRateLimitRetry(
-        () => withMatrixMutationAbort(() => client.setPowerLevel(vaultId, userId, desiredLevel), signal, "set role"),
-        signal,
-      );
     }
     await storage.refreshRoomState(vaultId, { ...options, signal });
     const finalMembership = (await storage.getRoomMembership(vaultId, userId, { ...options, signal })) ?? "invite";

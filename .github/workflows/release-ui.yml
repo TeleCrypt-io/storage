@@ -16,9 +16,6 @@ on:
         type: string
         required: false
 
-env:
-  HARNESS_SECRET_FREE_EVIDENCE: "1"
-
 permissions:
   contents: read
 
@@ -37,7 +34,7 @@ jobs:
       DEPLOY_ENV: ${{ github.event_name == 'push' && 'stage' || inputs.environment || 'stage' }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -53,7 +50,7 @@ jobs:
             "$DEPLOY_ENV" "$RELEASE_TAG_INPUT" >>"$GITHUB_OUTPUT"
           printf 'deploy_env=%s\n' "$DEPLOY_ENV" >>"$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.selection.outputs.source_sha }}
           path: source
@@ -65,7 +62,7 @@ jobs:
           SOURCE_SHA: ${{ steps.selection.outputs.source_sha }}
         run: test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
 
-      - uses: actions/setup-node@v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: source/.node-version
           cache: npm
@@ -108,7 +105,7 @@ jobs:
             "$DEPLOY_ENV" "$SOURCE_KIND" "$RELEASE_TAG" "$SOURCE_SHA" \
             "$SOURCE_METADATA_REF" source prepared
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: prepared-site
           path: prepared/
@@ -127,10 +124,11 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: main
           persist-credentials: false
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: prepared-site
           path: prepared/
@@ -166,10 +164,11 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: main
           persist-credentials: false
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: prepared-site
           path: prepared/

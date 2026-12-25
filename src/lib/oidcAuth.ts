@@ -66,6 +66,29 @@ export function hasMatchingOidcCallback(): boolean {
   return Boolean(window.sessionStorage.getItem(`telecrypt:oauth2:pkce:v1:${state}`));
 }
 
+/**
+ * Handles an OIDC error callback that arrived without a matching local PKCE state
+ * (e.g. invalid_client before state round-trip), clearing stale client_id cache
+ * and surfacing an error instead of silently dropping it.
+ */
+export async function handleUnmatchedOidcCallback(signal?: AbortSignal): Promise<string | null> {
+  const params = readCallbackParams();
+  const error = params.get("error");
+  window.history.replaceState({}, "", window.location.pathname || "/");
+  if (!error) return null;
+  clearOidcTransientState();
+  if (error === "invalid_client" || error === "unauthorized_client") {
+    try {
+      const { homeserver } = getRuntimeSettings();
+      const meta = await discoverOidcIssuer(homeserver, signal);
+      window.localStorage.removeItem(`${CLIENT_ID_PREFIX}${validateOidcEndpoint(meta.issuer, "OIDC issuer")}`);
+    } catch {
+      // Best-effort cache reset.
+    }
+  }
+  return error === "access_denied" ? "Sign-in was cancelled" : "Sign-in failed";
+}
+
 /** Revokes an existing session on MAS/Matrix, updating persisted tokens if a fallback refresh rotates them. */
 export async function revokeSessionOnServer(session: Session, signal?: AbortSignal): Promise<void> {
   const { homeserver } = getRuntimeSettings();

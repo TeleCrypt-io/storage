@@ -675,6 +675,30 @@ describe("FileManager refresh identity", () => {
     expect(screen.getByTestId("retry-key-backup")).toBeInTheDocument();
   });
 
+  it("refuses physical media deletion when reconcileUploadReceipt returns uncertain", async () => {
+    const storage = fakeStorage("uncertain-reconcile");
+    const session = {
+      homeserver: "http://localhost:8008", userId: "@alice:localhost:8008",
+      deviceId: "DEVICE1", accessToken: "access", refreshToken: "refresh", oidcClientId: "client",
+    };
+    const receipt = { treeId: "!vault:localhost", mediaId: "mxc://localhost/uncertain", transactionId: "txn-10", status: "uploading" as const };
+    window.localStorage.setItem(
+      `telecrypt-io-ui:pending-uploads:${JSON.stringify([session.homeserver, session.userId])}`,
+      JSON.stringify([receipt]),
+    );
+    vi.mocked(core.reconcileUploadReceipt).mockResolvedValueOnce({
+      ...receipt,
+      status: "uncertain",
+    });
+    useStorageMock.mockReturnValue({ storage, session } as never);
+    render(<FileManager />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByTestId("cleanup-upload"));
+    expect(await screen.findByTestId("upload-cleanup-error")).toHaveTextContent(/Media was kept/i);
+    expect(core.cleanupFileUpload).not.toHaveBeenCalled();
+    expect(loadPendingUploads(session)).toEqual([{ ...receipt, status: "uncertain" }]);
+  });
+
   it("cleans up an orphan receipt without an attachment event", async () => {
     const storage = fakeStorage("orphan");
     const session = {

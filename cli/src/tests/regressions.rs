@@ -295,10 +295,10 @@ fn virtual_paths_are_validated_and_metadata_path_takes_precedence() {
 
 #[tokio::test]
 async fn cleanup_finds_committed_encrypted_file_without_transaction_id() {
-    let (tmp, server, opened) = sdk_fixture().await;
+    let (tmp, server, mut opened) = sdk_fixture().await;
     let source = tmp.path().join("file");
     fs::write(&source, b"data").unwrap();
-    files::upload(&opened, "!vault:example.test", &source, None)
+    files::upload(&mut opened, "!vault:example.test", &source, None)
         .await
         .unwrap();
     let history = serve_sent_history(&server).await;
@@ -311,7 +311,7 @@ async fn cleanup_finds_committed_encrypted_file_without_transaction_id() {
         .expect(1)
         .mount(&server)
         .await;
-    files::cleanup(&opened, "!vault:example.test", "media", None)
+    files::cleanup(&mut opened, "!vault:example.test", "media", None)
         .await
         .unwrap();
     assert_eq!(
@@ -324,7 +324,7 @@ async fn cleanup_finds_committed_encrypted_file_without_transaction_id() {
 
 #[tokio::test]
 async fn cleanup_skips_already_redacted_events_and_remains_idempotent() {
-    let (_tmp, server, opened) = sdk_fixture().await;
+    let (_tmp, server, mut opened) = sdk_fixture().await;
     let mut saved = receipt("!vault:example.test", "event-send-unconfirmed");
     saved.event_id = Some("$redacted-original".into());
     opened.profile.write(&saved.name, &saved).unwrap();
@@ -344,7 +344,7 @@ async fn cleanup_skips_already_redacted_events_and_remains_idempotent() {
         .mount(&server)
         .await;
     for event_id in [None, Some("$redacted-original")] {
-        files::cleanup(&opened, "!vault:example.test", "media", event_id)
+        files::cleanup(&mut opened, "!vault:example.test", "media", event_id)
             .await
             .unwrap();
     }
@@ -356,7 +356,7 @@ async fn cleanup_skips_already_redacted_events_and_remains_idempotent() {
 #[tokio::test]
 async fn failed_media_put_cleans_allocation_when_owner_endpoint_confirms_absence() {
     for status in [200, 404] {
-        let (tmp, server, opened) = sdk_fixture().await;
+        let (tmp, server, mut opened) = sdk_fixture().await;
         let source = tmp.path().join("file");
         fs::write(&source, b"data").unwrap();
         Mock::given(method("PUT"))
@@ -376,13 +376,13 @@ async fn failed_media_put_cleans_allocation_when_owner_endpoint_confirms_absence
             .expect(1)
             .mount(&server)
             .await;
-        let error = files::upload(&opened, "!vault:example.test", &source, None)
+        let error = files::upload(&mut opened, "!vault:example.test", &source, None)
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "media upload failed (HTTP 403)");
         assert!(error.details["uploadReceipt"].is_null());
         assert!(files::receipts(&opened.profile).unwrap().is_empty());
-        session::logout_guard(&opened.profile, false).unwrap();
+        session::logout_guard(&opened.profile, false, false).unwrap();
         let requests = server.received_requests().await.unwrap();
         let upload = requests
             .iter()
@@ -396,18 +396,18 @@ async fn failed_media_put_cleans_allocation_when_owner_endpoint_confirms_absence
 }
 
 #[tokio::test]
-async fn delete_hides_original_before_a_replacement_redaction_can_fail() {
-    let (tmp, server, opened) = sdk_fixture().await;
+async fn delete_redacts_replacements_before_original_so_retry_succeeds() {
+    let (tmp, server, mut opened) = sdk_fixture().await;
     let source = tmp.path().join("file");
     fs::write(&source, b"data").unwrap();
-    files::upload(&opened, "!vault:example.test", &source, None)
+    files::upload(&mut opened, "!vault:example.test", &source, None)
         .await
         .unwrap();
     serve_sent_history(&server).await;
     files::rename(&opened, "!vault:example.test", "$sent0", "renamed/file.txt")
         .await
         .unwrap();
-    let mut events = serve_sent_history(&server).await;
+    serve_sent_history(&server).await;
     Mock::given(method("DELETE"))
         .and(path("/_matrix/client/unstable/io.telecrypt/media/media"))
         .respond_with(ResponseTemplate::new(200))
@@ -416,18 +416,20 @@ async fn delete_hides_original_before_a_replacement_redaction_can_fail() {
     Mock::given(method("PUT"))
         .and(path_regex(r"/redact/(\$|%24)sent1/"))
         .respond_with(
-            ResponseTemplate::new(403)
-                .set_body_json(json!({"errcode":"M_FORBIDDEN","error":"redaction forbidden"})),
+            ResponseTemplate::new(503)
+                .set_body_json(json!({"errcode":"M_UNAVAILABLE","error":"temporary error"})),
         )
+        .up_to_n_times(1)
         .with_priority(1)
         .mount(&server)
         .await;
-    let error = files::delete(&opened, "!vault:example.test", "$sent0")
+    let error = files::delete(&mut opened, "!vault:example.test", "$sent0")
         .await
         .unwrap_err();
     assert_eq!(error.details["outcome"], "media-deleted-redaction-pending");
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(redactions(&requests), ["$sent0", "$sent1"]);
+    // Replacement ($sent1) was attempted FIRST, leaving $sent0 intact so retry can succeed.
+    assert_eq!(redactions(&requests), ["$sent1"]);
     assert!(
         requests.iter().position(|r| r.method == "DELETE").unwrap()
             < requests
@@ -435,23 +437,12 @@ async fn delete_hides_original_before_a_replacement_redaction_can_fail() {
                 .position(|r| r.url.path().contains("/redact/"))
                 .unwrap()
     );
-    events.push(json!({"type":"m.room.redaction","event_id":"$redaction","sender":"@alice:example.test","room_id":"!vault:example.test","origin_server_ts":20,"content":{},"redacts":"$sent0"}));
-    events.reverse();
-    Mock::given(method("GET"))
-        .and(path_regex(r"/_matrix/client/v3/rooms/.+/messages"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"start":"back","chunk":events,"state":[]})),
-        )
-        .with_priority(1)
-        .mount(&server)
-        .await;
-    assert!(
-        files::list(&opened, "!vault:example.test").await.unwrap()["files"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    // Retrying delete now succeeds cleanly and redacts $sent1 then $sent0.
+    files::delete(&mut opened, "!vault:example.test", "$sent0")
+        .await
+        .unwrap();
+    let all_redactions = redactions(&server.received_requests().await.unwrap());
+    assert_eq!(all_redactions, ["$sent1", "$sent1", "$sent0"]);
     opened.close().await.unwrap();
 }
 
@@ -476,7 +467,11 @@ async fn logout_retry_resumes_authorized_revocation_without_rechecking_guards() 
         .unwrap();
     let saved = receipt("!vault:example.test", "media-allocated");
     profile.write(&saved.name, &saved).unwrap();
-    assert!(session::prepare_logout(&profile, false).await.is_err());
+    assert!(
+        session::prepare_logout(&profile, false, false)
+            .await
+            .is_err()
+    );
     profile
         .write(
             "logout.json",
@@ -486,7 +481,11 @@ async fn logout_retry_resumes_authorized_revocation_without_rechecking_guards() 
             },
         )
         .unwrap();
-    assert!(session::prepare_logout(&profile, false).await.unwrap());
+    assert!(
+        session::prepare_logout(&profile, false, false)
+            .await
+            .unwrap()
+    );
     assert!(server.received_requests().await.unwrap().is_empty());
     assert!(profile.read::<Value>("key-safe.json").unwrap().is_some());
     assert_eq!(files::receipts(&profile).unwrap().len(), 1);
@@ -509,7 +508,7 @@ async fn logout_phases_are_bounded_and_keep_retryable_state() {
         .await;
     let error = crate::with_deadline(
         Duration::from_millis(500),
-        session::prepare_logout(&profile, false),
+        session::prepare_logout(&profile, false, false),
     )
     .await
     .unwrap_err();
@@ -564,10 +563,10 @@ async fn vault_creation_rejects_bad_room_ids_before_success_or_partial_results()
 
 #[tokio::test]
 async fn invalid_virtual_paths_cannot_allocate_media_or_publish_renames() {
-    let (tmp, server, opened) = sdk_fixture().await;
+    let (tmp, server, mut opened) = sdk_fixture().await;
     let source = tmp.path().join("file");
     fs::write(&source, b"data").unwrap();
-    files::upload(&opened, "!vault:example.test", &source, None)
+    files::upload(&mut opened, "!vault:example.test", &source, None)
         .await
         .unwrap();
     serve_sent_history(&server).await;
@@ -581,7 +580,7 @@ async fn invalid_virtual_paths_cannot_allocate_media_or_publish_renames() {
         "a/   /b",
     ] {
         assert!(
-            files::upload(&opened, "!vault:example.test", &source, Some(name))
+            files::upload(&mut opened, "!vault:example.test", &source, Some(name))
                 .await
                 .is_err()
         );
@@ -614,5 +613,44 @@ async fn invalid_virtual_paths_cannot_allocate_media_or_publish_renames() {
         1
     );
     assert!(files::receipts(&opened.profile).unwrap().is_empty());
+    opened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn mid_command_media_upload_401_refreshes_token_and_retries() {
+    let (tmp, server, mut opened) = sdk_fixture().await;
+    let source = tmp.path().join("big.txt");
+    fs::write(&source, b"payload").unwrap();
+    discovery(&server, &opened.session).await;
+    Mock::given(method("PUT"))
+        .and(path("/_matrix/media/v3/upload/example.test/media"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            format!("Bearer {}", opened.session.access_token),
+        ))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .set_body_json(json!({"errcode":"M_UNKNOWN_TOKEN","error":"expired"})),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "refreshed-access",
+            "refresh_token": "refreshed-refresh",
+            "token_type": "Bearer",
+            "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let uploaded = files::upload(&mut opened, "!vault:example.test", &source, None)
+        .await
+        .unwrap();
+    assert_eq!(uploaded["id"], "$sent0");
+    assert_eq!(opened.session.access_token, "refreshed-access");
     opened.close().await.unwrap();
 }

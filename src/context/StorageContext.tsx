@@ -11,6 +11,8 @@ import type { TeleCryptIOStorage } from "@telecrypt-io/storage";
 import { getRuntimeSettings } from "../lib/buildConfig";
 import { formatOperationError } from "../lib/formatOperationError";
 import {
+  hasPersistedPendingBackups,
+  hasPersistedUnconfirmedKeySafe,
   resumeBackupTracking,
   settleKeyBackupBeforeLogout,
   startBackupTracking,
@@ -21,6 +23,7 @@ import {
   beginOidcLogin,
   clearDeviceId,
   completeOidcLoginFromCallback,
+  handleUnmatchedOidcCallback,
   hasMatchingOidcCallback,
   hasOidcCallback,
   revokeSessionOnServer,
@@ -46,7 +49,10 @@ interface StorageContextValue {
   accountSignal: AbortSignal | null;
   error: string | null;
   connectLog: ConnectLogEntry[];
-  loginWithOidc: () => Promise<void>;
+  hasSavedSession: boolean;
+  replacementAbandonRequired: boolean;
+  retryConnect: () => Promise<void>;
+  loginWithOidc: (options?: { abandonUnconfirmedRecoveryKey?: boolean }) => Promise<void>;
   logout: (options?: { abandonUnconfirmedRecoveryKey?: boolean }) => Promise<void>;
   logoutPending: boolean;
 }
@@ -71,6 +77,7 @@ export function StorageProvider({ children }: { children: ReactNode }) {
   const [connectLog, setConnectLog] = useState<ConnectLogEntry[]>([]);
   const [logoutPending, setLogoutPending] = useState(false);
   const [accountSignal, setAccountSignal] = useState<AbortSignal | null>(null);
+  const [replacementAbandonRequired, setReplacementAbandonRequired] = useState(false);
 
   const genRef = useRef(0);
   const storageRef = useRef<TeleCryptIOStorage | null>(null);
@@ -122,6 +129,7 @@ export function StorageProvider({ children }: { children: ReactNode }) {
 
       setStatus("connecting");
       setError(null);
+      setReplacementAbandonRequired(false);
       setConnectLog([{ at: Date.now(), message: `Opening encrypted session for ${initialSession.userId}…` }]);
 
       try {
@@ -226,7 +234,17 @@ export function StorageProvider({ children }: { children: ReactNode }) {
       }
       if (hasOidcCallback()) {
         if (!hasMatchingOidcCallback()) {
-          window.history.replaceState({}, "", window.location.pathname || "/");
+          const unmatchedError = await handleUnmatchedOidcCallback();
+          if (unmatchedError) {
+            setError(unmatchedError);
+            const existing = loadSession();
+            if (existing) {
+              void connect(existing);
+            } else {
+              setStatus("error");
+            }
+            return;
+          }
         } else {
           const gen = ++genRef.current;
           const controller = new AbortController();
@@ -276,6 +294,23 @@ export function StorageProvider({ children }: { children: ReactNode }) {
           );
         }
         await settleKeyBackupBeforeLogout(live);
+      } else if (current) {
+        if (await hasPersistedUnconfirmedKeySafe(current)) {
+          if (!abandonUnconfirmed) {
+            const err = new Error(
+              "The saved session has an unconfirmed Recovery Key. Retry connection first, or explicitly confirm abandoning access to the created Safe.",
+            );
+            (err as Error & { requireAbandonConfirm?: boolean }).requireAbandonConfirm = true;
+            throw err;
+          }
+        }
+        if (hasPersistedPendingBackups(current) && !abandonUnconfirmed) {
+          const err = new Error(
+            "Decryption keys for recent uploads are still waiting for key backup. Retry connection first, or explicitly confirm abandoning local encryption keys.",
+          );
+          (err as Error & { requireAbandonConfirm?: boolean }).requireAbandonConfirm = true;
+          throw err;
+        }
       }
       if (current && loadPendingUploads(current).some(isCleanupPendingUpload)) {
         throw new Error("Finish or clean up pending uploads in Files before logging out.");
@@ -284,14 +319,30 @@ export function StorageProvider({ children }: { children: ReactNode }) {
     [],
   );
 
-  const loginWithOidc = useCallback(async () => {
+  const retryConnect = useCallback(async () => {
+    const existing = sessionRef.current ?? loadSession();
+    if (!existing) {
+      setStatus("signed-out");
+      setError(null);
+      setReplacementAbandonRequired(false);
+      return;
+    }
+    await connect(existing);
+  }, [connect]);
+
+  const loginWithOidc = useCallback(async (options?: { abandonUnconfirmedRecoveryKey?: boolean }) => {
     const live = storageRef.current;
     const current = sessionRef.current ?? loadSession();
     try {
-      await ensureSafeToLeave(live, current, false);
-      if (current) rememberLocalCleanup(current);
+      await ensureSafeToLeave(live, current, Boolean(options?.abandonUnconfirmedRecoveryKey));
+      setReplacementAbandonRequired(false);
+      const latestCurrent = sessionRef.current ?? loadSession() ?? current;
+      if (latestCurrent) rememberLocalCleanup(latestCurrent);
     } catch (err) {
       if (live) resumeBackupTracking(live);
+      if ((err as { requireAbandonConfirm?: boolean })?.requireAbandonConfirm) {
+        setReplacementAbandonRequired(true);
+      }
       setError(formatOperationError(err));
       return;
     }
@@ -333,15 +384,18 @@ export function StorageProvider({ children }: { children: ReactNode }) {
         setLogoutPending(false);
         return;
       }
-      rememberLocalCleanup(target);
+      // Re-read after settlement in case backup retries rotated the OAuth refresh/access tokens.
+      const latestTarget = sessionRef.current ?? loadSession() ?? target;
+      rememberLocalCleanup(latestTarget);
       stopActive();
       try {
-        await revokeSessionOnServer(target);
-        clearDeviceId(target.oidcIssuer);
+        await revokeSessionOnServer(latestTarget);
+        clearDeviceId(latestTarget.oidcIssuer);
         clearSession();
-        await finishLocalCleanup(target);
+        await finishLocalCleanup(latestTarget);
         setStatus("signed-out");
         setError(null);
+        setReplacementAbandonRequired(false);
       } catch (err) {
         setError(formatOperationError(err));
         setStatus("error");
@@ -352,6 +406,8 @@ export function StorageProvider({ children }: { children: ReactNode }) {
     [ensureSafeToLeave, logoutPending, stopActive],
   );
 
+  const hasSavedSession = Boolean(session ?? loadSession());
+
   return (
     <StorageContext.Provider
       value={{
@@ -361,6 +417,9 @@ export function StorageProvider({ children }: { children: ReactNode }) {
         accountSignal,
         error,
         connectLog,
+        hasSavedSession,
+        replacementAbandonRequired,
+        retryConnect,
         loginWithOidc,
         logout,
         logoutPending,

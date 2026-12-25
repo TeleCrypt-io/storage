@@ -198,3 +198,23 @@ it("recovers a committed upload receipt after tab closure before backup-target p
   expect(reloaded.waitForKeyBackup).toHaveBeenCalledWith(receipt.treeId, receipt.fileId, { metadataEventId: receipt.fileId });
   expect(loadPendingUploads(account)).toEqual([]);
 });
+
+it("forgetDeletedBackup clears both pending backups and upload receipts for deleted files and vaults", async () => {
+  const { savePendingUpload, loadPendingUploads } = await import("./pendingUploads");
+  const { forgetDeletedBackup, getPendingBackups, trackPendingBackup } = await import("./keyBackup");
+  const account = { homeserver: "https://matrix.example.test", userId: "@alice:example.test" };
+  const { storage } = fixture();
+  trackPendingBackup(storage, { treeId: "!vault", fileId: "$f1", metadataEventId: "$f1", mediaId: "mxc://example.test/m1" });
+  trackPendingBackup(storage, { treeId: "!vault", fileId: "$f2", metadataEventId: "$f2", mediaId: "mxc://example.test/m2" });
+  savePendingUpload(account, { treeId: "!vault", fileId: "$f1", mediaId: "mxc://example.test/m1", status: "backup-pending" });
+  savePendingUpload(account, { treeId: "!vault", fileId: "$f2", mediaId: "mxc://example.test/m2", status: "backup-pending" });
+
+  forgetDeletedBackup(storage, "!vault", "$f1");
+  expect(getPendingBackups(storage)).toHaveLength(1);
+  expect(loadPendingUploads(account)).toHaveLength(1);
+
+  // Deleting the whole vault (fileId === undefined) clears all remaining vault targets and receipts.
+  forgetDeletedBackup(storage, "!vault");
+  expect(getPendingBackups(storage)).toEqual([]);
+  expect(loadPendingUploads(account)).toEqual([]);
+});

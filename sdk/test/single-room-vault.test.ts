@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { EventType, MatrixEvent, MsgType, type MatrixClient } from "matrix-js-sdk";
 import { EventShieldReason } from "matrix-js-sdk/lib/crypto-api/index.js";
-import { TeleCryptIOStorage } from "../src/TeleCryptIOStorage.js";
-import { deleteFile, deleteVault, listFiles, reconcileUploadReceipt, shareVault } from "../src/core/operations.js";
+import { TeleCryptIOStorage, withTreeMutation } from "../src/TeleCryptIOStorage.js";
+import { declineInvite, deleteFile, deleteVault, getTreeActionCapabilities, listFiles, reconcileUploadReceipt, shareVault } from "../src/core/operations.js";
 import {
   isStorageVaultRoom,
   STORAGE_ROOM_ENCRYPTION_ALGORITHM,
@@ -220,12 +220,13 @@ describe("single-room vault timeline folding & deletion", () => {
       canDelete: true,
     });
 
-    // Delete removes physical media first, then redacts original $f1 BEFORE $rename1.
+    // Delete removes physical media first, then redacts rename replacements BEFORE original $f1
+    // so transient replacement redaction failures remain cleanly retryable.
     await deleteFile(storage, room.roomId, "$f1");
     expect(deletedCalls).toEqual(["/media/ABCDEFGHIJKLMNOPQRSTUVWX"]);
     expect(redactedCalls.length).toBe(2);
-    expect(redactedCalls[0]).toContain(encodeURIComponent("$f1"));
-    expect(redactedCalls[1]).toContain(encodeURIComponent("$rename1"));
+    expect(redactedCalls[0]).toContain(encodeURIComponent("$rename1"));
+    expect(redactedCalls[1]).toContain(encodeURIComponent("$f1"));
   });
 
   it("creates vaults with the exact rust-cli room creation contract and requires Key Safe readiness", async () => {
@@ -404,7 +405,7 @@ describe("single-room vault timeline folding & deletion", () => {
     expect(redactedCalls).toEqual([]);
   });
 
-  it("re-verifies reader signed devices when retrying shareVault on an existing invite", async () => {
+  it("re-verifies reader signed devices BEFORE mutating ban/role/invite in shareVault", async () => {
     const { client, inviteCalls, room } = makeMockClient({
       inviteMembership: "invite",
       signedByOwner: false,
@@ -416,5 +417,109 @@ describe("single-room vault timeline folding & deletion", () => {
       /history keys could not be shared/i,
     );
     expect(inviteCalls).toEqual([]);
+    expect(client.setPowerLevel).not.toHaveBeenCalled();
+  });
+
+  it("resets a re-invited former editor's power level to viewer BEFORE inviting and rejects invalid roles", async () => {
+    const order: string[] = [];
+    const { client, room } = makeMockClient({ inviteMembership: "ban", signedByOwner: true });
+    (room.currentState as { getStateEvents: (t: string, k?: string) => unknown }).getStateEvents = (type: string, stateKey = "") => {
+      if (type === EventType.RoomEncryption && stateKey === "") {
+        return { getContent: () => ({ algorithm: STORAGE_ROOM_ENCRYPTION_ALGORITHM }) };
+      }
+      if (type === VAULT_PURPOSE_TYPE && stateKey === VAULT_PURPOSE_KEY) {
+        return { getContent: () => ({ [VAULT_ENABLED_KEY]: true }) };
+      }
+      if (type === EventType.RoomPowerLevels && stateKey === "") {
+        return { getContent: () => ({ users_default: 0, events_default: 50, redact: 50, users: { "@alice:stage.telecrypt.io": 100, "@bob:stage.telecrypt.io": 50 } }) };
+      }
+      return null;
+    };
+    (client as unknown as { unban: ReturnType<typeof vi.fn> }).unban = vi.fn(async () => {
+      order.push("unban");
+      return {};
+    });
+    (client as unknown as { setPowerLevel: ReturnType<typeof vi.fn> }).setPowerLevel = vi.fn(async (_r: string, _u: string, lvl: number) => {
+      order.push(`pl:${lvl}`);
+      return {};
+    });
+    (client as unknown as { invite: ReturnType<typeof vi.fn> }).invite = vi.fn(async () => {
+      order.push("invite");
+      return {};
+    });
+    const storage = new TeleCryptIOStorage(client, { persistentCryptoStore: false });
+    vi.spyOn(storage.keySafe, "requireReady").mockResolvedValue(undefined);
+
+    await expect(shareVault(storage, room.roomId, "@bob:stage.telecrypt.io", "superadmin" as never)).rejects.toThrow(/role must be/i);
+    expect(order).toEqual([]);
+
+    await shareVault(storage, room.roomId, "@bob:stage.telecrypt.io", "viewer");
+    expect(order).toEqual(["unban", "pl:0", "invite"]);
+  });
+
+  it("releases the withTreeMutation queue when a queued operation is aborted before running", async () => {
+    const { client } = makeMockClient({});
+    let unblockFirst!: () => void;
+    const firstGate = new Promise<string>((resolve) => {
+      unblockFirst = () => resolve("first");
+    });
+    const first = withTreeMutation(client, () => firstGate);
+    const controller = new AbortController();
+    const cancelled = withTreeMutation(client, async () => "never", controller.signal);
+    const third = withTreeMutation(client, async () => "third");
+    controller.abort();
+    unblockFirst();
+    await expect(first).resolves.toBe("first");
+    await expect(cancelled).rejects.toThrow(/cancelled/i);
+    await expect(third).resolves.toBe("third");
+  });
+
+  it("returns uncertain from reconcileUploadReceipt when vault is unavailable or history has undecryptable events", async () => {
+    const { client, room } = makeMockClient({
+      messages: [
+        { event_id: "$undec", sender: "@alice:stage.telecrypt.io", type: EventType.RoomMessageEncrypted },
+      ],
+    });
+    (client as unknown as { getEventMapper: () => unknown }).getEventMapper = () => (raw: Record<string, unknown>) => ({
+      getId: () => raw.event_id,
+      getSender: () => raw.sender,
+      getType: () => raw.type,
+      getContent: () => ({}),
+      getTs: () => 1000,
+      isDecryptionFailure: () => true,
+      isRedacted: () => false,
+    });
+    const storage = new TeleCryptIOStorage(client, { persistentCryptoStore: false });
+    vi.spyOn(storage.keySafe, "requireReady").mockResolvedValue(undefined);
+
+    const missingVault = await reconcileUploadReceipt(storage, {
+      treeId: "!missing:stage.telecrypt.io",
+      mediaId: "mxc://stage.telecrypt.io/ABCDEFGHIJKLMNOPQRSTUVWX",
+      status: "uploading",
+    });
+    expect(missingVault.status).toBe("uncertain");
+
+    const undecryptable = await reconcileUploadReceipt(storage, {
+      treeId: room.roomId,
+      mediaId: "mxc://stage.telecrypt.io/ABCDEFGHIJKLMNOPQRSTUVWX",
+      status: "uploading",
+    });
+    expect(undecryptable.status).toBe("uncertain");
+  });
+
+  it("refuses declineInvite on an already-joined vault and disables deleteTree when co-owner cannot kick creator", async () => {
+    const { client, room } = makeMockClient({});
+    (room as unknown as { getMembersWithMembership: (m: string) => Array<{ userId: string; powerLevel: number }> }).getMembersWithMembership = (m: string) =>
+      m === "join"
+        ? [
+            { userId: "@alice:stage.telecrypt.io", powerLevel: 100 },
+            { userId: "@creator:stage.telecrypt.io", powerLevel: Number.POSITIVE_INFINITY },
+          ]
+        : [];
+    const storage = new TeleCryptIOStorage(client, { persistentCryptoStore: false });
+    vi.spyOn(storage.keySafe, "requireReady").mockResolvedValue(undefined);
+
+    await expect(declineInvite(storage, room.roomId)).rejects.toThrow(/pending vault invitation/i);
+    expect(getTreeActionCapabilities(storage, room.roomId).deleteTree).toBe(false);
   });
 });

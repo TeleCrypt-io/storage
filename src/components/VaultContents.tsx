@@ -77,18 +77,21 @@ export function VaultContents({
   vault,
   onNavUp,
   onPartialUpload,
+  onFilesLoaded,
   selection,
   onSelect,
 }: {
   vault: VaultInfo;
   onNavUp: () => void;
   onPartialUpload?: (storage: TeleCryptIOStorage, error: core.MutationPartialError) => boolean;
+  onFilesLoaded?: (files: ListedFileInfo[] | null) => void;
   selection: Selection;
   onSelect: (sel: Selection) => void;
 }) {
   const treeId = vault.id;
   const { storage, session, accountSignal } = useStorage();
   const [files, setFiles] = useState<ListedFileInfo[] | null>(null);
+  const [undecryptableCount, setUndecryptableCount] = useState(0);
   const [treeActions, setTreeActions] = useState<TreeActionCapabilities | null>(null);
   const [prefix, setPrefix] = useState("");
   const [mutationError, setError] = useState<string | null>(null);
@@ -121,6 +124,8 @@ export function VaultContents({
     mutationRequestRef.current += 1;
     mutationInFlightRef.current = false;
     setFiles(null);
+    onFilesLoaded?.(null);
+    setUndecryptableCount(0);
     setTreeActions(null);
     setPrefix("");
     setError(null);
@@ -175,8 +180,14 @@ export function VaultContents({
       identityRef.current.treeId === treeId;
     try {
       const signal = operation?.signal ?? accountSignal;
+      let undecryptable = 0;
       const fileList = await withAccountSignal(signal, () =>
-        core.listFiles(storage, treeId, { signal: signal ?? undefined }),
+        core.listFiles(storage, treeId, {
+          signal: signal ?? undefined,
+          onUndecryptable: (count) => {
+            undecryptable = count;
+          },
+        }),
       );
       if (request !== refreshRequestRef.current || !isCurrentRefresh()) return;
       let nextTreeActions: TreeActionCapabilities | null = null;
@@ -187,16 +198,20 @@ export function VaultContents({
         capabilityError = err;
       }
       setFiles(fileList);
+      onFilesLoaded?.(fileList);
+      setUndecryptableCount(undecryptable);
       setTreeActions(nextTreeActions);
       setRefreshError(capabilityError ? formatOperationError(capabilityError) : null);
     } catch (err) {
       if (request === refreshRequestRef.current && isCurrentRefresh()) {
         setFiles(null);
+        onFilesLoaded?.(null);
+        setUndecryptableCount(0);
         setTreeActions(null);
         setRefreshError(formatOperationError(err));
       }
     }
-  }, [accountSignal, storage, treeId]);
+  }, [accountSignal, onFilesLoaded, storage, treeId]);
 
   useEffect(() => observeStorage(storage, refresh, treeId), [storage, refresh, treeId]);
 
@@ -335,8 +350,7 @@ export function VaultContents({
         }),
       );
       if (!isCurrentMutation(operation)) return;
-      const bytes = Uint8Array.from(result.bytes);
-      const blob = new Blob([bytes], { type: "application/octet-stream" });
+      const blob = new Blob([result.bytes as BlobPart], { type: "application/octet-stream" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -345,7 +359,7 @@ export function VaultContents({
       document.body.appendChild(a);
       a.click();
       a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
     } catch (err) {
       if (isCurrentMutation(operation)) setError(formatOperationError(err));
     } finally {
@@ -422,6 +436,7 @@ export function VaultContents({
       data-testid="vault-detail"
       data-vault-id={treeId}
       onDragOver={(e) => {
+        if (!treeActions?.uploadFile) return;
         e.preventDefault();
         setDragOver(true);
       }}
@@ -515,9 +530,17 @@ export function VaultContents({
         />
       </div>
 
-      <p className="upload-hint muted">
-        Files upload into this vault{prefix ? ` under ${prefix}/` : ""}. Use Upload files, Upload folder, or drag files here.
-      </p>
+      {treeActions?.uploadFile && (
+        <p className="upload-hint muted">
+          Files upload into this vault{prefix ? ` under ${prefix}/` : ""}. Use Upload files, Upload folder, or drag files here.
+        </p>
+      )}
+
+      {undecryptableCount > 0 && (
+        <p className="warning" data-testid="undecryptable-warning">
+          {undecryptableCount} encrypted {undecryptableCount === 1 ? "item" : "items"} in this vault could not be decrypted. Check your Decryption Key Safe before deleting this vault.
+        </p>
+      )}
 
       {error && (
         <p className="error" data-testid="vault-detail-error">
@@ -672,7 +695,9 @@ export function VaultContents({
         </table>
         {empty && (
           <p className="empty-state muted" data-testid="no-files">
-            This vault is empty. Upload files with the Upload files button above, or drag and drop files here.
+            {treeActions?.uploadFile
+              ? "This vault is empty. Upload files with the Upload files button above, or drag and drop files here."
+              : "This vault is empty."}
           </p>
         )}
       </div>

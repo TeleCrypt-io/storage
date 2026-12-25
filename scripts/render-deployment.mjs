@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildContentSecurityPolicy } from "./csp.mjs";
 
 const repositoryRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const publicAssets = JSON.parse(fs.readFileSync(path.join(repositoryRoot, "public-assets.json"), "utf8"));
@@ -21,17 +22,12 @@ if (!/^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(serverName) || serverNam
 }
 
 const publicAssetOrigin = publicAssets.origin;
-const csp = [
-  "default-src 'none'",
-  "base-uri 'none'",
-  "object-src 'none'",
-  "script-src 'self' 'wasm-unsafe-eval'",
-  "style-src 'self'",
-  `img-src 'self' ${publicAssetOrigin}`,
-  "form-action 'self'",
-  // Discovery and the configured Matrix/OIDC endpoints only.
-  `connect-src 'self' https://${serverName} https://backend.${serverName}`,
-].join("; ");
+// Discovery and the configured Matrix/OIDC endpoints only.
+const csp = buildContentSecurityPolicy(publicAssetOrigin, [
+  "'self'",
+  `https://${serverName}`,
+  `https://backend.${serverName}`,
+]);
 
 function replaceInFile(file, replacements) {
   const filePath = path.join(dist, file);

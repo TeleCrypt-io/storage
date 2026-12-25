@@ -50,7 +50,7 @@ function primitiveDetail(value: unknown): string | undefined {
   return undefined;
 }
 
-function formatDiagnosticValue(value: unknown, seen: Set<object>): string {
+function formatDiagnosticValue(value: unknown, seen: Set<object>, includeStack: boolean): string {
   const primitive = primitiveDetail(value);
   if (primitive !== undefined) return primitive;
   if (value === null) return "null";
@@ -68,32 +68,32 @@ function formatDiagnosticValue(value: unknown, seen: Set<object>): string {
         message === "" ? "[error without a message]" : sanitizeDiagnosticText(message),
       ];
       if (name !== "Error") details.push(`name=${sanitizeDiagnosticText(name)}`);
-      if (value.stack && value.stack !== `${name}: ${message}`) {
+      if (includeStack && value.stack && value.stack !== `${name}: ${message}`) {
         details.push(`stack=${sanitizeDiagnosticText(value.stack)}`);
       }
       if (value.cause !== undefined) {
-        details.push(`cause: ${formatDiagnosticValue(value.cause, seen)}`);
+        details.push(`cause: ${formatDiagnosticValue(value.cause, seen, includeStack)}`);
       }
       if (value instanceof AggregateError) {
-        details.push(`errors: [${[...value.errors].map((error) => formatDiagnosticValue(error, seen)).join(", ")}]`);
+        details.push(`errors: [${[...value.errors].map((error) => formatDiagnosticValue(error, seen, includeStack)).join(", ")}]`);
       }
       for (const [key, child] of Object.entries(value)) {
         if (["name", "message", "stack", "cause", "errors"].includes(key)) continue;
         const safeKey = sanitizeDiagnosticText(key);
         details.push(
-          `${safeKey}=${DIAGNOSTIC_SECRET_FIELD.test(key) ? "<redacted>" : formatDiagnosticValue(child, seen)}`,
+          `${safeKey}=${DIAGNOSTIC_SECRET_FIELD.test(key) ? "<redacted>" : formatDiagnosticValue(child, seen, includeStack)}`,
         );
       }
       return details.join("; ");
     }
 
     if (Array.isArray(value)) {
-      return `[${value.map((item) => formatDiagnosticValue(item, seen)).join(", ")}]`;
+      return `[${value.map((item) => formatDiagnosticValue(item, seen, includeStack)).join(", ")}]`;
     }
 
     const properties = Object.entries(value).map(([key, child]) => {
       const safeKey = sanitizeDiagnosticText(key);
-      return `${safeKey}=${DIAGNOSTIC_SECRET_FIELD.test(key) ? "<redacted>" : formatDiagnosticValue(child, seen)}`;
+      return `${safeKey}=${DIAGNOSTIC_SECRET_FIELD.test(key) ? "<redacted>" : formatDiagnosticValue(child, seen, includeStack)}`;
     });
     return properties.length === 0 ? "[object Object]" : `{ ${properties.join(", ")} }`;
   } finally {
@@ -102,8 +102,8 @@ function formatDiagnosticValue(value: unknown, seen: Set<object>): string {
 }
 
 /** Format an error, its cause, and AggregateError members without truncation. */
-export function formatDiagnosticError(error: unknown): string {
-  return formatDiagnosticValue(error, new Set<object>());
+export function formatDiagnosticError(error: unknown, options?: { includeStack?: boolean }): string {
+  return formatDiagnosticValue(error, new Set<object>(), options?.includeStack ?? true);
 }
 
 /** Preserve a cause as a secret-safe Error for lower-level Web boundaries. */

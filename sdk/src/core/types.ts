@@ -17,6 +17,8 @@ export interface FileInfo {
 export interface ListedFileInfo extends FileInfo {
   canRename: boolean;
   canDelete: boolean;
+  createdAt?: string | null;
+  updatedAt?: string | null;
 }
 
 export interface Member {

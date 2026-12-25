@@ -279,7 +279,7 @@ describe("formatOperationError", () => {
     named.stack = "BackendFailure: named failure\n    at provider boundary";
     const namedDetail = formatOperationError(named);
     expect(namedDetail).toContain("name=BackendFailure");
-    expect(namedDetail).toContain("stack=BackendFailure: named failure ");
+    expect(namedDetail).not.toContain("stack=");
 
   });
 
@@ -576,6 +576,55 @@ describe("login", () => {
       await Promise.resolve();
     });
     expect(storage.stopClient).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers retry and requires explicit abandonment confirmation before replacing a failed session with pending backups", async () => {
+    const storage = fakeStorage();
+    vi.mocked(core.discoverOidcIssuer).mockResolvedValue({
+      issuer: SESSION.oidcIssuer,
+      token_endpoint: `${SESSION.oidcIssuer}oauth2/token`,
+    } as never);
+    vi.mocked(core.TeleCryptIOStorage.createFromOidc)
+      .mockRejectedValueOnce(new Error("temporary outage"))
+      .mockResolvedValueOnce(storage as never);
+    vi.mocked(core.listVaults).mockResolvedValue([]);
+    sessionStorage.setItem("telecrypt-io-ui:session", JSON.stringify(SESSION));
+    localStorage.setItem(
+      `telecrypt-io-ui:pending-key-backups:${JSON.stringify([SESSION.homeserver, SESSION.userId, SESSION.deviceId])}`,
+      JSON.stringify([{ treeId: "!vault", fileId: "$f1" }]),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(await screen.findByTestId("auth-error")).toHaveTextContent("temporary outage");
+    expect(screen.getByTestId("retry-connect")).toBeInTheDocument();
+
+    // Attempting replacement login without confirmation must refuse and show the explicit abandon box.
+    await user.click(screen.getByTestId("oidc-login"));
+    expect(oidcAuth.beginOidcLogin).not.toHaveBeenCalled();
+    expect(await screen.findByTestId("replace-session-abandon")).toBeInTheDocument();
+
+    // Clicking Retry connection recovers the saved session without wiping local keys.
+    await user.click(screen.getByTestId("retry-connect"));
+    expect(await screen.findByTestId("current-user")).toHaveTextContent(SESSION.userId);
+  });
+
+  it("clears cached client_id and surfaces error on unmatched OIDC error callback", async () => {
+    localStorage.setItem(`telecrypt-io-ui:oidc-client:${SESSION.oidcIssuer}`, "stale-client");
+    vi.mocked(core.discoverOidcIssuer).mockResolvedValue({
+      issuer: SESSION.oidcIssuer,
+      token_endpoint: `${SESSION.oidcIssuer}oauth2/token`,
+    } as never);
+    window.history.replaceState({}, "", "/?error=invalid_client");
+
+    render(<App />);
+
+    expect(await screen.findByTestId("auth-error")).toHaveTextContent("Sign-in failed");
+    await waitFor(() =>
+      expect(localStorage.getItem(`telecrypt-io-ui:oidc-client:${SESSION.oidcIssuer}`)).toBeNull(),
+    );
+    expect(window.location.search).toBe("");
   });
 });
 
@@ -896,7 +945,7 @@ describe("vault contents", () => {
     expect(screen.getByTestId("details-panel").querySelector(".details-list")).toBeNull();
   });
 
-  it("shows vault details and switches to file details on selection", async () => {
+  it("shows vault details and switches to file details on selection without re-reading history", async () => {
     vi.mocked(core.getVaultDetails).mockResolvedValue({
       name: "Docs",
       id: "!vault:localhost",
@@ -916,13 +965,9 @@ describe("vault contents", () => {
     );
     await user.click(await screen.findByTestId("file-item"));
     await waitFor(() =>
-      expect(core.getFileDetails).toHaveBeenCalledWith(
-        expect.anything(),
-        "!vault:localhost",
-        "$f1",
-        abortOptions(),
-      ),
+      expect(screen.getByTestId("details-panel")).toHaveTextContent("file.txt"),
     );
+    expect(core.getFileDetails).not.toHaveBeenCalled();
   });
 });
 
@@ -1133,12 +1178,18 @@ describe("Decryption Key Safe", () => {
     Object.defineProperty(URL, "createObjectURL", { configurable: true, value: create });
     Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: revoke });
     const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const setTimeoutSpy = vi.spyOn(window, "setTimeout");
     await user.click(screen.getByTestId("save-key-safe-key"));
     expect(create).toHaveBeenCalledWith(expect.any(Blob));
     expect(click).toHaveBeenCalled();
+    expect(revoke).not.toHaveBeenCalled();
+    const scheduled = setTimeoutSpy.mock.calls.find(([, delay]) => delay === 60_000);
+    expect(scheduled).toBeDefined();
+    (scheduled![0] as () => void)();
     expect(revoke).toHaveBeenCalledWith("blob:test-key");
     expect(storage.keySafe.confirmSaved).not.toHaveBeenCalled();
     expect(screen.getByTestId("nav-vaults")).toBeDisabled();
+    setTimeoutSpy.mockRestore();
   });
 
   it("restores the existing safe before allowing files", async () => {
