@@ -4,6 +4,7 @@ import { StorageProvider, useStorage } from "./context/StorageContext";
 import { LoginScreen } from "./components/LoginScreen";
 import { BrandMark } from "./components/BrandMark";
 import { formatElapsed } from "./lib/formatElapsed";
+import { isCleanupPendingUpload, loadPendingUploads } from "./lib/pendingUploads";
 
 const FileManager = lazy(async () => ({ default: (await import("./components/FileManager")).FileManager }));
 const RecoveryPanel = lazy(async () => ({
@@ -64,10 +65,26 @@ function Shell() {
   }, [storage]);
   const [abandonLogout, setAbandonLogout] = useState(false);
   const [confirmAbandon, setConfirmAbandon] = useState(false);
+  const [abandonUploadsLogout, setAbandonUploadsLogout] = useState(false);
+  const [confirmAbandonUploads, setConfirmAbandonUploads] = useState(false);
   const [logoutCheckError, setLogoutCheckError] = useState<string | null>(null);
   async function requestLogout() {
+    setLogoutCheckError(null);
     try {
-      if ((await storage?.keySafe.getStatus())?.state === "confirmation-required") { setAbandonLogout(true); return; }
+      if ((await storage?.keySafe.getStatus())?.state === "confirmation-required") {
+        setAbandonLogout(true);
+        return;
+      }
+      if (session) {
+        try {
+          if (loadPendingUploads(session).some(isCleanupPendingUpload)) {
+            setAbandonUploadsLogout(true);
+            return;
+          }
+        } catch {
+          // Let logout surface corrupt upload receipt storage cleanly.
+        }
+      }
       await logout();
     } catch { setLogoutCheckError("Could not check the Recovery Key. Retry before logging out."); }
   }
@@ -128,6 +145,13 @@ function Shell() {
           <label><input type="checkbox" checked={confirmAbandon} onChange={(e) => setConfirmAbandon(e.target.checked)} data-testid="logout-abandon-recovery-key-confirm" />I understand that abandoning the unconfirmed Recovery Key permanently locks access to the created Safe.</label>
           <button disabled={!confirmAbandon || logoutPending} onClick={() => { setAbandonLogout(false); setConfirmAbandon(false); void logout({ abandonUnconfirmedRecoveryKey: true }); }} data-testid="logout-abandon-recovery-key">Abandon key and log out</button>
           <button onClick={() => { setAbandonLogout(false); setConfirmAbandon(false); }}>Cancel</button>
+        </div>}
+        {abandonUploadsLogout && <div role="dialog" aria-modal="true" aria-label="Pending uploads" data-testid="logout-inaccessible-uploads">
+          <p>Unresolved upload receipts remain. Finish or clean them up in Files first, or explicitly abandon these local receipts (remote media is not deleted).</p>
+          <button onClick={() => { setView("vaults"); setAbandonUploadsLogout(false); setConfirmAbandonUploads(false); }} data-testid="logout-go-files">Open Files</button>
+          <label><input type="checkbox" checked={confirmAbandonUploads} onChange={(e) => setConfirmAbandonUploads(e.target.checked)} data-testid="logout-abandon-uploads-confirm" />I understand that abandoning unresolved local upload receipts leaves any remote media untouched.</label>
+          <button disabled={!confirmAbandonUploads || logoutPending} onClick={() => { setAbandonUploadsLogout(false); setConfirmAbandonUploads(false); void logout({ abandonInaccessibleUploads: true }); }} data-testid="logout-abandon-uploads">Abandon receipts and log out</button>
+          <button onClick={() => { setAbandonUploadsLogout(false); setConfirmAbandonUploads(false); }}>Cancel</button>
         </div>}
 
         {error && (

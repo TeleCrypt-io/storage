@@ -28,7 +28,7 @@ import {
   hasOidcCallback,
   revokeSessionOnServer,
 } from "../lib/oidcAuth";
-import { isCleanupPendingUpload, loadPendingUploads } from "../lib/pendingUploads";
+import { clearCleanupPendingUploads, isCleanupPendingUpload, loadPendingUploads } from "../lib/pendingUploads";
 import { clearSession, loadSession, saveSession, type Session } from "../lib/session";
 
 export type ConnectionStatus = "signed-out" | "connecting" | "ready" | "error";
@@ -52,8 +52,8 @@ interface StorageContextValue {
   hasSavedSession: boolean;
   replacementAbandonRequired: boolean;
   retryConnect: () => Promise<void>;
-  loginWithOidc: (options?: { abandonUnconfirmedRecoveryKey?: boolean }) => Promise<void>;
-  logout: (options?: { abandonUnconfirmedRecoveryKey?: boolean }) => Promise<void>;
+  loginWithOidc: (options?: { abandonUnconfirmedRecoveryKey?: boolean; abandonInaccessibleUploads?: boolean }) => Promise<void>;
+  logout: (options?: { abandonUnconfirmedRecoveryKey?: boolean; abandonInaccessibleUploads?: boolean }) => Promise<void>;
   logoutPending: boolean;
 }
 
@@ -285,7 +285,13 @@ export function StorageProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const ensureSafeToLeave = useCallback(
-    async (live: TeleCryptIOStorage | null, current: Session | null, abandonUnconfirmed = false) => {
+    async (
+      live: TeleCryptIOStorage | null,
+      current: Session | null,
+      options?: { abandonUnconfirmedRecoveryKey?: boolean; abandonInaccessibleUploads?: boolean },
+    ) => {
+      const abandonUnconfirmed = Boolean(options?.abandonUnconfirmedRecoveryKey);
+      const abandonUploads = Boolean(options?.abandonInaccessibleUploads);
       if (live) {
         const safe = await live.keySafe.getStatus();
         if (safe.state === "confirmation-required" && !abandonUnconfirmed) {
@@ -313,7 +319,12 @@ export function StorageProvider({ children }: { children: ReactNode }) {
         }
       }
       if (current && loadPendingUploads(current).some(isCleanupPendingUpload)) {
-        throw new Error("Finish or clean up pending uploads in Files before logging out.");
+        if (!abandonUploads) {
+          const err = new Error("Finish or clean up pending uploads in Files before logging out.");
+          (err as Error & { requireUploadAbandonConfirm?: boolean }).requireUploadAbandonConfirm = true;
+          throw err;
+        }
+        clearCleanupPendingUploads(current);
       }
     },
     [],
@@ -330,17 +341,23 @@ export function StorageProvider({ children }: { children: ReactNode }) {
     await connect(existing);
   }, [connect]);
 
-  const loginWithOidc = useCallback(async (options?: { abandonUnconfirmedRecoveryKey?: boolean }) => {
+  const loginWithOidc = useCallback(async (options?: { abandonUnconfirmedRecoveryKey?: boolean; abandonInaccessibleUploads?: boolean }) => {
     const live = storageRef.current;
     const current = sessionRef.current ?? loadSession();
     try {
-      await ensureSafeToLeave(live, current, Boolean(options?.abandonUnconfirmedRecoveryKey));
+      await ensureSafeToLeave(live, current, {
+        abandonUnconfirmedRecoveryKey: options?.abandonUnconfirmedRecoveryKey,
+        abandonInaccessibleUploads: options?.abandonInaccessibleUploads ?? options?.abandonUnconfirmedRecoveryKey,
+      });
       setReplacementAbandonRequired(false);
       const latestCurrent = sessionRef.current ?? loadSession() ?? current;
       if (latestCurrent) rememberLocalCleanup(latestCurrent);
     } catch (err) {
       if (live) resumeBackupTracking(live);
-      if ((err as { requireAbandonConfirm?: boolean })?.requireAbandonConfirm) {
+      if (
+        (err as { requireAbandonConfirm?: boolean; requireUploadAbandonConfirm?: boolean })?.requireAbandonConfirm ||
+        (err as { requireUploadAbandonConfirm?: boolean })?.requireUploadAbandonConfirm
+      ) {
         setReplacementAbandonRequired(true);
       }
       setError(formatOperationError(err));
@@ -363,7 +380,7 @@ export function StorageProvider({ children }: { children: ReactNode }) {
   }, [ensureSafeToLeave, stopActive]);
 
   const logout = useCallback(
-    async (options?: { abandonUnconfirmedRecoveryKey?: boolean }) => {
+    async (options?: { abandonUnconfirmedRecoveryKey?: boolean; abandonInaccessibleUploads?: boolean }) => {
       if (logoutPending) return;
       const target = sessionRef.current ?? loadSession();
       if (!target) {
@@ -376,17 +393,18 @@ export function StorageProvider({ children }: { children: ReactNode }) {
       const live = storageRef.current;
       setLogoutPending(true);
       setError(null);
+      let latestTarget: Session;
       try {
-        await ensureSafeToLeave(live, target, Boolean(options?.abandonUnconfirmedRecoveryKey));
+        await ensureSafeToLeave(live, target, options);
+        // Re-read after settlement in case backup retries rotated the OAuth refresh/access tokens.
+        latestTarget = sessionRef.current ?? loadSession() ?? target;
+        rememberLocalCleanup(latestTarget);
       } catch (err) {
         if (live) resumeBackupTracking(live);
         setError(formatOperationError(err));
         setLogoutPending(false);
         return;
       }
-      // Re-read after settlement in case backup retries rotated the OAuth refresh/access tokens.
-      const latestTarget = sessionRef.current ?? loadSession() ?? target;
-      rememberLocalCleanup(latestTarget);
       stopActive();
       try {
         await revokeSessionOnServer(latestTarget);

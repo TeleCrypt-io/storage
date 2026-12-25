@@ -298,6 +298,7 @@ pub struct Options {
 }
 
 pub async fn run(profile: &Profile, options: Options) -> Result<Value> {
+    profile.reject_managed_output_path(&options.credentials_file)?;
     if profile.read::<Value>("session.json")?.is_some()
         || profile.read::<Value>("logout.json")?.is_some()
     {

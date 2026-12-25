@@ -133,6 +133,32 @@ impl Profile {
         self.dir.join(name)
     }
 
+    pub fn reject_managed_output_path(&self, path: &Path) -> Result<()> {
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .context("cannot inspect working directory")?
+                .join(path)
+        };
+        let normalized = normalize_lexical(&candidate);
+        let profile_dir = normalize_lexical(&self.dir);
+        if normalized == profile_dir || normalized.starts_with(profile_dir.join("db")) {
+            return Err(Error::new(
+                "output path cannot target CLI-managed profile storage",
+            ));
+        }
+        if normalized.parent() == Some(profile_dir.as_path())
+            && let Some(name) = normalized.file_name().and_then(|n| n.to_str())
+            && Self::is_owned_file(name)
+        {
+            return Err(Error::new(
+                "output path cannot collide with a CLI-managed profile file",
+            ));
+        }
+        Ok(())
+    }
+
     fn is_owned_file(name: &str) -> bool {
         matches!(
             name,
@@ -261,5 +287,41 @@ impl Profile {
         }
         sync_dir(&self.dir)?;
         self.remove("logout.json")
+    }
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    let mut suffix = Vec::new();
+    let mut probe = normalized.clone();
+    while !probe.exists() {
+        if let Some(name) = probe.file_name() {
+            suffix.push(name.to_os_string());
+            if !probe.pop() {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    if let Ok(mut resolved) = fs::canonicalize(&probe) {
+        for part in suffix.into_iter().rev() {
+            resolved.push(part);
+        }
+        resolved
+    } else {
+        normalized
     }
 }

@@ -225,7 +225,7 @@ pub async fn upload(
     let (ciphertext, mut info) = encrypt(&data)?;
     let transaction_id = oidc::random_id(24)?;
     let preallocated = opened
-        .client
+        .client()
         .media()
         .create_content_uri()
         .await
@@ -617,7 +617,7 @@ async fn redact(room: &Room, event_id: &str) -> Result<()> {
 
 async fn require_own_redaction_permission(opened: &Opened, room: &Room) -> Result<()> {
     let self_user = opened
-        .client
+        .client()
         .user_id()
         .ok_or_else(|| Error::new("Matrix user identity is unavailable"))?;
     let power_levels = room

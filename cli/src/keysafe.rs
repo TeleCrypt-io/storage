@@ -26,9 +26,9 @@ pub fn local(profile: &Profile) -> Result<LocalSafe> {
 }
 
 async fn native_ready(opened: &Opened) -> Result<bool> {
-    let own_device_signed = match (opened.client.user_id(), opened.client.device_id()) {
+    let own_device_signed = match (opened.client().user_id(), opened.client().device_id()) {
         (Some(user_id), Some(device_id)) => {
-            let enc = opened.client.encryption();
+            let enc = opened.client().encryption();
             let signed = enc
                 .get_device(user_id, device_id)
                 .await
@@ -48,14 +48,14 @@ async fn native_ready(opened: &Opened) -> Result<bool> {
     };
     Ok(own_device_signed
         && opened
-            .client
+            .client()
             .encryption()
             .cross_signing_status()
             .await
             .is_some_and(|s| s.is_complete())
-        && opened.client.encryption().backups().are_enabled().await
+        && opened.client().encryption().backups().are_enabled().await
         && opened
-            .client
+            .client()
             .encryption()
             .secret_storage()
             .is_enabled()
@@ -70,7 +70,7 @@ pub async fn status(opened: &Opened) -> Result<Value> {
     } else if local.ready && native_ready(opened).await? {
         "ready"
     } else if opened
-        .client
+        .client()
         .encryption()
         .secret_storage()
         .is_enabled()
@@ -117,7 +117,7 @@ pub async fn setup(opened: &Opened, output: Option<&Path>) -> Result<Value> {
     let resuming_pending = state.pending.is_some();
     if !resuming_pending {
         if opened
-            .client
+            .client()
             .encryption()
             .secret_storage()
             .is_enabled()
@@ -139,6 +139,7 @@ pub async fn setup(opened: &Opened, output: Option<&Path>) -> Result<Value> {
     }
     let pending = state.pending.as_ref().unwrap();
     if let Some(output) = output {
+        opened.profile.reject_managed_output_path(output)?;
         let expected = format!("{}\n", pending.key);
         if resuming_pending && std::fs::symlink_metadata(output).is_ok() {
             private_metadata(output, false)?;
@@ -165,7 +166,7 @@ pub async fn setup(opened: &Opened, output: Option<&Path>) -> Result<Value> {
     .context("invalid pending recovery metadata")?;
     let key = SecretStorageKey::from_account_data(&pending.key, content)
         .context("invalid pending Recovery Key")?;
-    let secret_storage = opened.client.encryption().secret_storage();
+    let secret_storage = opened.client().encryption().secret_storage();
     if let Some(default) = secret_storage
         .fetch_default_key_id()
         .await
@@ -183,7 +184,7 @@ pub async fn setup(opened: &Opened, output: Option<&Path>) -> Result<Value> {
         }
         opened.mark_backup()?;
         opened
-            .client
+            .client()
             .encryption()
             .recovery()
             .recover(&pending.key)
@@ -192,13 +193,13 @@ pub async fn setup(opened: &Opened, output: Option<&Path>) -> Result<Value> {
     } else {
         opened.mark_backup()?;
         opened
-            .client
+            .client()
             .encryption()
             .bootstrap_cross_signing_if_needed(None)
             .await
             .context("cannot bootstrap upstream cross-signing")?;
         opened
-            .client
+            .client()
             .encryption()
             .recovery()
             .enable()
@@ -226,7 +227,7 @@ pub async fn confirm(opened: &Opened) -> Result<Value> {
     }
     // Recover verifies that the exact pending key unlocks all native secrets.
     opened
-        .client
+        .client()
         .encryption()
         .recovery()
         .recover(&state.pending.as_ref().unwrap().key)
@@ -254,7 +255,7 @@ pub async fn restore(opened: &Opened, key_stdin: bool) -> Result<Value> {
         // Allow restore to supersede an unconfirmed local pending key when the
         // account already has a DIFFERENT Secret Storage key on the server.
         let remote_differs = opened
-            .client
+            .client()
             .encryption()
             .secret_storage()
             .fetch_default_key_id()
@@ -277,7 +278,7 @@ pub async fn restore(opened: &Opened, key_stdin: bool) -> Result<Value> {
 
 pub async fn restore_with_key(opened: &Opened, key: &str) -> Result<Value> {
     opened
-        .client
+        .client()
         .encryption()
         .recovery()
         .recover(key)
@@ -285,7 +286,7 @@ pub async fn restore_with_key(opened: &Opened, key: &str) -> Result<Value> {
         .context("cannot unlock Secret Storage or restore signing/backup secrets")?;
     opened.sync().await?;
     opened.settle().await?;
-    if !opened.client.encryption().backups().are_enabled().await {
+    if !opened.client().encryption().backups().are_enabled().await {
         return Err(Error::new("room-key backup was not restored"));
     }
     if !native_ready(opened).await? {

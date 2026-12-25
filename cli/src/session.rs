@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 pub struct Opened {
-    pub client: Client,
+    pub(crate) client: Option<Client>,
     pub http: reqwest::Client,
     pub media_http: reqwest::Client,
     pub session: Session,
@@ -24,6 +24,11 @@ pub struct Opened {
 }
 
 impl Opened {
+    pub fn client(&self) -> &Client {
+        self.client
+            .as_ref()
+            .expect("opened Matrix client is initialized")
+    }
     async fn build_client(
         http: &reqwest::Client,
         profile: &Profile,
@@ -101,7 +106,7 @@ impl Opened {
         session.refresh(&http, profile, false).await?;
         let client = Self::build_client(&http, profile, &session).await?;
         let opened = Self {
-            client,
+            client: Some(client),
             http,
             media_http,
             session,
@@ -117,7 +122,10 @@ impl Opened {
         self.session
             .refresh(&self.http, &self.profile, true)
             .await?;
-        self.client = Self::build_client(&self.http, &self.profile, &self.session).await?;
+        // Drop the previous Client before reopening the same SQLite store directory.
+        self.client.take();
+        self.client = Some(Self::build_client(&self.http, &self.profile, &self.session).await?);
+        self.sync().await?;
         Ok(())
     }
 
@@ -128,12 +136,15 @@ impl Opened {
         self.session
             .refresh(&self.http, &self.profile, false)
             .await?;
-        self.client = Self::build_client(&self.http, &self.profile, &self.session).await?;
+        // Drop the previous Client before reopening the same SQLite store directory.
+        self.client.take();
+        self.client = Some(Self::build_client(&self.http, &self.profile, &self.session).await?);
+        self.sync().await?;
         Ok(true)
     }
 
     pub async fn sync(&self) -> Result<()> {
-        self.client
+        self.client()
             .sync_once(SyncSettings::default().timeout(Duration::from_secs(0)))
             .await
             .context("Matrix synchronization failed")?;
@@ -141,7 +152,7 @@ impl Opened {
     }
 
     pub async fn settle(&self) -> Result<()> {
-        let backups = self.client.encryption().backups();
+        let backups = self.client().encryption().backups();
         tokio::time::timeout(
             Duration::from_secs(60),
             std::future::IntoFuture::into_future(backups.wait_for_steady_state()),
@@ -283,6 +294,7 @@ pub async fn prepare_logout(
     profile: &Profile,
     abandon_recovery_key: bool,
     abandon_inaccessible_uploads: bool,
+    local_only: bool,
 ) -> Result<bool> {
     let progress: Option<LogoutProgress> = profile.read("logout.json")?;
     if progress.as_ref().is_some_and(|p| p.remote_done) {
@@ -292,26 +304,28 @@ pub async fn prepare_logout(
     if progress.is_none() {
         logout_guard(profile, abandon_recovery_key, abandon_inaccessible_uploads)?;
     }
+    if local_only {
+        profile.clear_after_logout()?;
+        return Ok(false);
+    }
     let session: Option<Session> = profile.read("session.json")?;
     if session.is_none() {
         profile.clear_after_logout()?;
         return Ok(false);
     }
     if progress.is_none() && session.as_ref().unwrap().user_id.is_some() {
-        let opened = Opened::open(profile).await?;
         let has_backup_pending_receipts = files::receipts(profile)?
             .iter()
             .any(|r| r.outcome == "event-acknowledged-backup-pending");
         let must_settle = keysafe::local(profile)?.ready
             || profile.read::<Value>("backup-pending.json")?.is_some()
             || has_backup_pending_receipts;
-        let result = if must_settle {
-            opened.settle().await
-        } else {
-            Ok(())
-        };
-        opened.close().await?;
-        result?;
+        if must_settle {
+            let opened = Opened::open(profile).await?;
+            let result = opened.settle().await;
+            opened.close().await?;
+            result?;
+        }
     }
     Ok(true)
 }

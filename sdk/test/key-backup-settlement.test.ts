@@ -139,4 +139,31 @@ describe("native key backup settlement", () => {
       "operation cancelled",
     );
   });
+
+  it("re-verifies sessions when the active backup version changes mid-settlement", async () => {
+    const { storage, client } = fixture({
+      [fileId]: makeEvent(fileId, "sess-1", false),
+      [editId]: makeEvent(editId, "sess-2", false),
+    });
+    let version = "1";
+    client.getCrypto().getActiveSessionBackupVersion.mockImplementation(async () => version);
+    const seenQueries: Array<{ path: string; version: string }> = [];
+    client.http.authedRequest.mockImplementation(async (_m: unknown, path: string, query?: { version?: string }) => {
+      seenQueries.push({ path, version: String(query?.version) });
+      if (path.endsWith("sess-2") && version === "1") {
+        // Backup version rotates mid-poll!
+        version = "2";
+      }
+      return backup;
+    });
+
+    await expect(
+      storage.waitForKeyBackup(vaultId, fileId, { metadataEventId: editId, timeoutMs: 1000 }),
+    ).resolves.toBe("backed_up");
+    const v2Paths = seenQueries.filter((q) => q.version === "2").map((q) => q.path);
+    expect(v2Paths).toEqual([
+      `/room_keys/keys/${encodeURIComponent(vaultId)}/sess-1`,
+      `/room_keys/keys/${encodeURIComponent(vaultId)}/sess-2`,
+    ]);
+  });
 });

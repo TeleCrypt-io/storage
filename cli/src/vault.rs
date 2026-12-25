@@ -68,7 +68,7 @@ pub async fn is_vault(room: &Room) -> Result<bool> {
 pub async fn room(opened: &Opened, vault_id: &str, invited: bool) -> Result<Room> {
     let id = RoomId::parse(vault_id).context("invalid vault room ID")?;
     let room = opened
-        .client
+        .client()
         .get_room(&id)
         .ok_or_else(|| Error::new("vault room is not visible on this device"))?;
     if room.state() != RoomState::Joined && !(invited && room.state() == RoomState::Invited) {
@@ -99,7 +99,7 @@ pub async fn create(opened: &Opened, name: &str) -> Result<Value> {
 
 pub async fn list(opened: &Opened) -> Result<Value> {
     let mut vaults = Vec::new();
-    for room in opened.client.rooms() {
+    for room in opened.client().rooms() {
         if matches!(room.state(), RoomState::Joined | RoomState::Invited) && is_vault(&room).await?
         {
             vaults.push(json!({"id":room.room_id(),"name":room.name(),"membership":if room.state() == RoomState::Invited { "invite" } else { "join" }}));
@@ -130,7 +130,7 @@ pub async fn delete(opened: &Opened, id: &str) -> Result<Value> {
         ));
     }
     let room = opened
-        .client
+        .client()
         .get_room(&parsed)
         .ok_or_else(|| Error::new("vault room is not visible on this device"))?;
     if !matches!(room.state(), RoomState::Joined | RoomState::Left) || !is_vault(&room).await? {
@@ -156,6 +156,14 @@ pub async fn delete(opened: &Opened, id: &str) -> Result<Value> {
                     .context("cannot remove shared participant before deleting vault")?;
             }
         }
+        // Re-sync and re-verify vault emptiness after kicking participants so a concurrent
+        // collaborator upload cannot be stranded in a forgotten room.
+        opened.sync().await?;
+        if files::contains_active_files(&files::history(&room).await?)? {
+            return Err(Error::new(
+                "shared participants were removed, but a newly committed file appeared before leaving; delete remaining files before retrying vault delete",
+            ));
+        }
         room.leave().await.context("cannot leave empty vault")?;
     }
     room.forget()
@@ -165,7 +173,7 @@ pub async fn delete(opened: &Opened, id: &str) -> Result<Value> {
 }
 
 async fn verify_reader_key_safe(opened: &Opened, user: &UserId) -> Result<()> {
-    let enc = opened.client.encryption();
+    let enc = opened.client().encryption();
     enc.request_user_identity(user)
         .await
         .context("cannot inspect reader encryption identity")?;

@@ -70,6 +70,8 @@ enum Storage {
         abandon_unconfirmed_recovery_key: bool,
         #[arg(long)]
         abandon_inaccessible_uploads: bool,
+        #[arg(long)]
+        local: bool,
     },
     KeySafe {
         #[command(subcommand)]
@@ -211,11 +213,13 @@ async fn run(cli: Cli, profile: &Profile) -> Result<Value> {
                 Storage::Logout {
                     abandon_unconfirmed_recovery_key,
                     abandon_inaccessible_uploads,
+                    local,
                 },
         } => {
             let _ = (
                 abandon_unconfirmed_recovery_key,
                 abandon_inaccessible_uploads,
+                local,
             );
             unreachable!("logout is handled across runtime shutdown")
         }
@@ -311,6 +315,7 @@ fn execute(cli: Cli, profile: &Profile) -> Result<Value> {
             Storage::Logout {
                 abandon_unconfirmed_recovery_key,
                 abandon_inaccessible_uploads,
+                local,
             },
     } = &cli.command
     {
@@ -320,6 +325,7 @@ fn execute(cli: Cli, profile: &Profile) -> Result<Value> {
                 profile,
                 *abandon_unconfirmed_recovery_key,
                 *abandon_inaccessible_uploads,
+                *local,
             ),
         ));
         // Stop every SDK background task and database handle before reading

@@ -64,3 +64,11 @@ export function clearPendingUploadsForTarget(account: Account, treeId: string, f
   if (remaining.length) window.localStorage.setItem(storageKey(account), JSON.stringify(remaining));
   else window.localStorage.removeItem(storageKey(account));
 }
+
+export function clearCleanupPendingUploads(account: Account): void {
+  const existing = loadPendingUploads(account);
+  const remaining = existing.filter((item) => !isCleanupPendingUpload(item));
+  if (remaining.length === existing.length) return;
+  if (remaining.length) window.localStorage.setItem(storageKey(account), JSON.stringify(remaining));
+  else window.localStorage.removeItem(storageKey(account));
+}

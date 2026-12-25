@@ -68,7 +68,8 @@ jobs:
           cache: npm
           cache-dependency-path: source/package-lock.json
 
-      - name: Pin npm to the selected source version
+      - if: steps.selection.outputs.source_kind == 'branch'
+        name: Pin npm to the selected source version
         shell: bash
         run: |
           set -euo pipefail
@@ -115,6 +116,7 @@ jobs:
       deploy_env: ${{ steps.selection.outputs.deploy_env }}
       source_sha: ${{ steps.selection.outputs.source_sha }}
       source_ref: ${{ steps.selection.outputs.metadata_source_ref }}
+      workflow_sha: ${{ github.sha }}
 
   upload-stage:
     needs: prepare
@@ -126,7 +128,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: ${{ needs.prepare.outputs.workflow_sha }}
           persist-credentials: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
@@ -138,23 +140,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.UPCLOUD_STAGE_SECRET_ACCESS_KEY }}
           SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
           SOURCE_METADATA_REF: ${{ needs.prepare.outputs.source_ref }}
-        run: |
-          set -euo pipefail
-          test -n "${AWS_ACCESS_KEY_ID:-}"
-          test -n "${AWS_SECRET_ACCESS_KEY:-}"
-          export AWS_DEFAULT_REGION=europe-2
-          export AWS_EC2_METADATA_DISABLED=true
-          export AWS_CONFIG_FILE="$RUNNER_TEMP/upcloud-aws-config"
-          cat >"$AWS_CONFIG_FILE" <<'EOF'
-          [default]
-          region = europe-2
-          request_checksum_calculation = when_required
-          response_checksum_validation = when_required
-          s3 =
-            addressing_style = path
-            signature_version = s3v4
-          EOF
-          bash scripts/publish-storage-release.sh stage "$SOURCE_SHA" "$SOURCE_METADATA_REF" prepared
+        run: bash scripts/publish-storage-release.sh stage "$SOURCE_SHA" "$SOURCE_METADATA_REF" prepared
 
   upload-production:
     needs: prepare
@@ -166,7 +152,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: ${{ needs.prepare.outputs.workflow_sha }}
           persist-credentials: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
@@ -178,20 +164,4 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.UPCLOUD_PRODUCTION_SECRET_ACCESS_KEY }}
           SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
           SOURCE_METADATA_REF: ${{ needs.prepare.outputs.source_ref }}
-        run: |
-          set -euo pipefail
-          test -n "${AWS_ACCESS_KEY_ID:-}"
-          test -n "${AWS_SECRET_ACCESS_KEY:-}"
-          export AWS_DEFAULT_REGION=europe-2
-          export AWS_EC2_METADATA_DISABLED=true
-          export AWS_CONFIG_FILE="$RUNNER_TEMP/upcloud-aws-config"
-          cat >"$AWS_CONFIG_FILE" <<'EOF'
-          [default]
-          region = europe-2
-          request_checksum_calculation = when_required
-          response_checksum_validation = when_required
-          s3 =
-            addressing_style = path
-            signature_version = s3v4
-          EOF
-          bash scripts/publish-storage-release.sh production "$SOURCE_SHA" "$SOURCE_METADATA_REF" prepared
+        run: bash scripts/publish-storage-release.sh production "$SOURCE_SHA" "$SOURCE_METADATA_REF" prepared

@@ -468,7 +468,7 @@ async fn logout_retry_resumes_authorized_revocation_without_rechecking_guards() 
     let saved = receipt("!vault:example.test", "media-allocated");
     profile.write(&saved.name, &saved).unwrap();
     assert!(
-        session::prepare_logout(&profile, false, false)
+        session::prepare_logout(&profile, false, false, false)
             .await
             .is_err()
     );
@@ -482,7 +482,7 @@ async fn logout_retry_resumes_authorized_revocation_without_rechecking_guards() 
         )
         .unwrap();
     assert!(
-        session::prepare_logout(&profile, false, false)
+        session::prepare_logout(&profile, false, false, false)
             .await
             .unwrap()
     );
@@ -495,6 +495,9 @@ async fn logout_retry_resumes_authorized_revocation_without_rechecking_guards() 
 async fn logout_phases_are_bounded_and_keep_retryable_state() {
     let (_tmp, server, opened) = sdk_fixture().await;
     let profile = opened.profile.clone();
+    profile
+        .write("backup-pending.json", &json!({"pending":true}))
+        .unwrap();
     opened.close().await.unwrap();
     Mock::given(method("GET"))
         .and(path("/_matrix/client/v3/sync"))
@@ -508,7 +511,7 @@ async fn logout_phases_are_bounded_and_keep_retryable_state() {
         .await;
     let error = crate::with_deadline(
         Duration::from_millis(500),
-        session::prepare_logout(&profile, false, false),
+        session::prepare_logout(&profile, false, false, false),
     )
     .await
     .unwrap_err();
@@ -652,5 +655,158 @@ async fn mid_command_media_upload_401_refreshes_token_and_retries() {
         .unwrap();
     assert_eq!(uploaded["id"], "$sent0");
     assert_eq!(opened.session.access_token, "refreshed-access");
+    opened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn logout_skips_sdk_open_when_nothing_to_settle_and_local_clears_wedged_profile() {
+    let (_tmp, profile) = profile();
+    let server = MockServer::start().await;
+    let mut s = session(&server);
+    // Simulate an expired session whose refresh endpoint returns 401.
+    s.expires_at = 0;
+    profile.write("session.json", &s).unwrap();
+    // Without Key Safe ready or pending backup, prepare_logout does not open the SDK or refresh.
+    assert!(
+        session::prepare_logout(&profile, false, false, false)
+            .await
+            .unwrap()
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    // When Key Safe is ready and token refresh fails, --local clears local profile state
+    // while still honoring pending-upload guards unless explicitly abandoned.
+    profile
+        .write("key-safe.json", &json!({"ready": true, "pending": null}))
+        .unwrap();
+    let pending = receipt("!vault:example.test", "media-uploaded");
+    profile.write(&pending.name, &pending).unwrap();
+    assert!(
+        session::prepare_logout(&profile, false, false, true)
+            .await
+            .is_err()
+    );
+    assert!(
+        !session::prepare_logout(&profile, false, true, true)
+            .await
+            .unwrap()
+    );
+    assert!(profile.read::<Value>("session.json").unwrap().is_none());
+    assert!(profile.read::<Value>("key-safe.json").unwrap().is_none());
+    assert!(files::receipts(&profile).unwrap().is_empty());
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[test]
+fn managed_profile_output_paths_are_rejected() {
+    let (tmp, profile) = profile();
+    assert!(
+        profile
+            .reject_managed_output_path(&profile.path("session.json"))
+            .is_err()
+    );
+    assert!(
+        profile
+            .reject_managed_output_path(&profile.path("db/matrix-sdk-state.sqlite3"))
+            .is_err()
+    );
+    assert!(
+        profile
+            .reject_managed_output_path(&profile.path("upload-abc.json"))
+            .is_err()
+    );
+    assert!(
+        profile
+            .reject_managed_output_path(&profile.dir.join("nested/../session.json"))
+            .is_err()
+    );
+    let safe_outside = tmp.path().join("recovery-key.txt");
+    assert!(profile.reject_managed_output_path(&safe_outside).is_ok());
+}
+
+#[tokio::test]
+async fn vault_delete_rechecks_emptiness_after_kicking_members() {
+    let (_tmp, server, opened) = sdk_fixture().await;
+    let kicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let kicked_kick = Arc::clone(&kicked);
+    let kicked_messages = Arc::clone(&kicked);
+
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/sync"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "next_batch": "sync-with-bob",
+            "rooms": {
+                "join": {
+                    "!vault:example.test": {
+                        "state": {
+                            "events": [{
+                                "type": "m.room.member",
+                                "state_key": "@bob:example.test",
+                                "sender": "@bob:example.test",
+                                "event_id": "$bob-join",
+                                "origin_server_ts": 2,
+                                "content": {"membership": "join"}
+                            }]
+                        },
+                        "timeline": {"events": [], "prev_batch": "back2", "limited": false},
+                        "ephemeral": {"events": []},
+                        "account_data": {"events": []},
+                        "unread_notifications": {}
+                    }
+                }
+            }
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    opened.sync().await.unwrap();
+
+    Mock::given(method("POST"))
+        .and(path_regex(r"/_matrix/client/v3/rooms/.+/kick"))
+        .respond_with(move |_req: &wiremock::Request| {
+            kicked_kick.store(true, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({}))
+        })
+        .expect(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"/_matrix/client/v3/rooms/.+/messages"))
+        .respond_with(move |_req: &wiremock::Request| {
+            if kicked_messages.load(Ordering::SeqCst) {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "start": "s1",
+                    "chunk": [{
+                        "type": "m.room.message",
+                        "sender": "@bob:example.test",
+                        "event_id": "$latefile",
+                        "origin_server_ts": 99,
+                        "room_id": "!vault:example.test",
+                        "content": {"msgtype": "m.file", "body": "late.txt"}
+                    }]
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({"start": "s0", "chunk": []}))
+            }
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"/_matrix/client/v3/rooms/.+/leave"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(0)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+
+    let err = vault::delete(&opened, "!vault:example.test")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("newly committed file appeared"),
+        "unexpected error: {err}"
+    );
     opened.close().await.unwrap();
 }

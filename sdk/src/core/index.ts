@@ -20,4 +20,4 @@ export * from "./keyBackup.js";
 export { formatDiagnosticError, sanitizeDiagnosticError, sanitizeDiagnosticText } from "./diagnostics.js";
 export * from "./logout.js";
 
-export { isKeySafeReady } from "../key-safe.js";
+export { isKeySafeReady, hasPersistedUnconfirmedKeySafe } from "../key-safe.js";

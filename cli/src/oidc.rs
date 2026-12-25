@@ -597,7 +597,7 @@ pub(super) async fn login_with_opener(
                 };
                 let fields: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
                 if url.path() != "/callback" || fields.get("state") != Some(&state) { let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await; continue; }
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 33\r\nConnection: close\r\n\r\nYou can close this browser window.").await;
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 34\r\nConnection: close\r\n\r\nYou can close this browser window.").await;
                 if fields.get("iss").is_some_and(|iss| iss != &session.authority.issuer) { return Err(Error::new("OAuth callback issuer mismatch")); }
                 return fields.get("code").cloned().ok_or_else(|| Error::new("OAuth authorization was rejected"));
             }

@@ -10,7 +10,7 @@ import {
   type UploadReceiptWriter,
 } from "../TeleCryptIOStorage.js";
 import { deleteOwnedMedia, redactFile } from "../media.js";
-import { prepareReaderHistorySharing } from "../sharing.js";
+import { verifyReaderCrossSigning } from "../sharing.js";
 import { validateMatrixEventId, validateMatrixRoomId, validateMatrixUserId } from "./constants.js";
 import {
   MutationOutcomeUnknownError,
@@ -276,9 +276,11 @@ export async function deleteVault(
     if (!self) throw new StorageError("Matrix user identity is unavailable");
 
     return withTreeMutation(client, async (s) => {
+      const existingRoom = storage.getVaultRoom(vaultId, { includeLeft: true });
+      if (!existingRoom) throw new StorageError("vault not found");
       const checkEmpty = async () => {
         try {
-          await storage.assertVaultEmpty(vaultId, s);
+          await storage.assertVaultEmpty(vaultId, s, { includeLeft: true });
         } catch (error) {
           if (error instanceof StorageError && error.message.includes("nonempty vault")) {
             throw new NonEmptyTreeError(vaultId);
@@ -289,26 +291,28 @@ export async function deleteVault(
 
       await checkEmpty();
 
-      const members = await storage.listMembers(vaultId, { signal: s });
-      for (const member of members) {
-        if (member.userId === self) continue;
+      if (existingRoom.getMyMembership() !== "leave") {
+        const members = await storage.listMembers(vaultId, { signal: s });
+        for (const member of members) {
+          if (member.userId === self) continue;
+          try {
+            await withRateLimitRetry(
+              () => withMatrixMutationAbort(() => client.kick(vaultId, member.userId, "Vault deleted"), s, "kick member"),
+              s,
+            );
+          } catch (error) {
+            if (!isGoneError(error)) throw error;
+          }
+        }
+
+        // Re-verify emptiness after kicking members and right before leaving/forgetting.
+        await checkEmpty();
+
         try {
-          await withRateLimitRetry(
-            () => withMatrixMutationAbort(() => client.kick(vaultId, member.userId, "Vault deleted"), s, "kick member"),
-            s,
-          );
+          await withRateLimitRetry(() => withMatrixMutationAbort(() => client.leave(vaultId), s, "leave vault"), s);
         } catch (error) {
           if (!isGoneError(error)) throw error;
         }
-      }
-
-      // Re-verify emptiness after kicking members and right before leaving/forgetting.
-      await checkEmpty();
-
-      try {
-        await withRateLimitRetry(() => withMatrixMutationAbort(() => client.leave(vaultId), s, "leave vault"), s);
-      } catch (error) {
-        if (!isGoneError(error)) throw error;
       }
       try {
         await withRateLimitRetry(() => withMatrixMutationAbort(() => client.forget(vaultId), s, "forget vault"), s);
@@ -604,8 +608,7 @@ export async function shareVault(
     const membership = await storage.getRoomMembership(vaultId, userId, { ...options, signal });
     // Validate reader Key Safe & cross-signing BEFORE mutating ban/role/invite state.
     if (membership !== "join") {
-      const verifyHistory = await prepareReaderHistorySharing(client, userId);
-      await verifyHistory();
+      await verifyReaderCrossSigning(client, userId);
     }
     const completed: string[] = [];
     if (membership === "ban") {

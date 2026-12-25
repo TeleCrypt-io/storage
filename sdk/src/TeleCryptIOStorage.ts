@@ -502,10 +502,12 @@ export class TeleCryptIOStorage {
     }
   }
 
-  getVaultRoom(vaultId: string): Room | null {
+  getVaultRoom(vaultId: string, options?: { includeLeft?: boolean }): Room | null {
     const room = this.client.getRoom(vaultId);
-    if (!room || room.getMyMembership() !== "join" || !isStorageVaultRoom(room)) return null;
-    return room;
+    if (!room || !isStorageVaultRoom(room)) return null;
+    const membership = room.getMyMembership();
+    if (membership === "join" || (options?.includeLeft && membership === "leave")) return room;
+    return null;
   }
 
   listVaultRooms(): Room[] {
@@ -711,20 +713,33 @@ export class TeleCryptIOStorage {
     return redacted;
   }
 
+  private async decryptHistoryEvent(
+    raw: Record<string, unknown>,
+  ): Promise<{ status: "redacted" } | { status: "undecryptable" } | { status: "decrypted"; event: MatrixEvent }> {
+    const ev = this.client.getEventMapper()(raw as never);
+    await this.client.decryptEventIfNeeded(ev);
+    if (ev.isRedacted()) return { status: "redacted" };
+    if (ev.isDecryptionFailure()) return { status: "undecryptable" };
+    return { status: "decrypted", event: ev };
+  }
+
   /**
    * Strict destructive emptiness check matching rust-cli files::contains_active_files:
    * reads complete paginated history, rejects undecryptable events, and rejects any unredacted
    * encrypted or plaintext m.file attachment before allowing vault deletion.
    */
-  async assertVaultEmpty(vaultId: string, signal?: AbortSignal): Promise<void> {
+  async assertVaultEmpty(
+    vaultId: string,
+    signal?: AbortSignal,
+    options?: { includeLeft?: boolean },
+  ): Promise<void> {
     await this.keySafe.requireReady({ signal });
     validateMatrixRoomId(vaultId, "vault ID");
-    const room = this.getVaultRoom(vaultId);
+    const room = this.getVaultRoom(vaultId, options);
     if (!room) throw new StorageError("vault not found");
 
     const rawEvents = await this.readAllVaultHistory(vaultId, signal);
     const redacted = this.collectRedactedIds(rawEvents);
-    const mapper = this.client.getEventMapper();
 
     for (const raw of rawEvents) {
       const eventId = typeof raw.event_id === "string" ? raw.event_id : undefined;
@@ -735,12 +750,10 @@ export class TeleCryptIOStorage {
       if (raw.type === EventType.RoomRedaction) continue;
 
       if (raw.type === EventType.RoomMessageEncrypted) {
-        const ev = mapper(raw as never);
-        await this.client.decryptEventIfNeeded(ev);
-        if (ev.isRedacted()) continue;
-        if (ev.isDecryptionFailure()) {
-          throw new UndecryptableFileError();
-        }
+        const result = await this.decryptHistoryEvent(raw);
+        if (result.status === "redacted") continue;
+        if (result.status === "undecryptable") throw new UndecryptableFileError();
+        const ev = result.event;
         if (ev.getType() === EventType.RoomMessage) {
           const content = ev.getContent();
           const relates = isRecord(content?.["m.relates_to"]) ? content["m.relates_to"] : undefined;
@@ -778,7 +791,6 @@ export class TeleCryptIOStorage {
 
     const rawEvents = await this.readAllVaultHistory(receipt.treeId, signal);
     const redacted = this.collectRedactedIds(rawEvents);
-    const mapper = this.client.getEventMapper();
     let sawUndecryptable = false;
 
     for (const raw of rawEvents) {
@@ -797,13 +809,13 @@ export class TeleCryptIOStorage {
         };
       }
       if (raw.type !== EventType.RoomMessageEncrypted) continue;
-      const ev = mapper(raw as never);
-      await this.client.decryptEventIfNeeded(ev);
-      if (ev.isRedacted()) continue;
-      if (ev.isDecryptionFailure()) {
+      const result = await this.decryptHistoryEvent(raw);
+      if (result.status === "redacted") continue;
+      if (result.status === "undecryptable") {
         sawUndecryptable = true;
         continue;
       }
+      const ev = result.event;
       if (ev.getType() !== EventType.RoomMessage) continue;
       const content = ev.getContent();
       if (
@@ -837,7 +849,6 @@ export class TeleCryptIOStorage {
     const rawEvents = await this.readAllVaultHistory(vaultId, signal);
     const redacted = this.collectRedactedIds(rawEvents);
     const decrypted: MatrixEvent[] = [];
-    const mapper = this.client.getEventMapper();
     const crypto = this.client.getCrypto();
     let undecryptableCount = 0;
 
@@ -845,13 +856,13 @@ export class TeleCryptIOStorage {
       if (raw.type !== EventType.RoomMessageEncrypted) continue;
       const eventId = typeof raw.event_id === "string" ? raw.event_id : undefined;
       if (eventId && redacted.has(eventId)) continue;
-      const ev = mapper(raw as never);
-      await this.client.decryptEventIfNeeded(ev);
-      if (ev.isRedacted()) continue;
-      if (ev.isDecryptionFailure()) {
+      const result = await this.decryptHistoryEvent(raw);
+      if (result.status === "redacted") continue;
+      if (result.status === "undecryptable") {
         undecryptableCount += 1;
         continue;
       }
+      const ev = result.event;
       if (crypto) {
         const encInfo = await crypto.getEncryptionInfoForEvent(ev);
         if (encInfo?.shieldReason === EventShieldReason.MISMATCHED_SENDER) continue;
@@ -996,10 +1007,14 @@ export class TeleCryptIOStorage {
         }
         if (putRes.status === 401 && !retriedAuth && parsedErr?.errcode === "M_UNKNOWN_TOKEN") {
           retriedAuth = true;
-          await this.client.whoami();
-          if (s?.aborted) throw new StorageError("operation cancelled");
-          token = this.client.getAccessToken();
-          validateMatrixToken(token);
+          try {
+            await this.client.whoami();
+            if (s?.aborted) throw new StorageError("operation cancelled");
+            token = this.client.getAccessToken();
+            validateMatrixToken(token);
+          } catch (error) {
+            throw new UploadPartialError("incomplete", receipt, error);
+          }
           continue;
         }
         if (putRes.status >= 400 && putRes.status < 500) {
@@ -1040,37 +1055,42 @@ export class TeleCryptIOStorage {
       }
 
       // Refresh membership immediately before encrypting attachment descriptor so removed members are excluded.
-      await this.refreshRoomState(vaultId, { signal: s });
-      const fileInfo: Record<string, unknown> = {
-        ...(encrypted.info as unknown as Record<string, unknown>),
-        url: mediaUri,
-      };
-      const content = {
-        msgtype: MsgType.File,
-        body: path,
-        filename: path,
-        "io.telecrypt.path": path,
-        info: { mimetype, size: data.byteLength },
-        file: fileInfo,
-      };
-
-      receipt.status = "uncertain";
-      await onReceipt?.({ ...receipt });
-      let sendRes: { event_id?: unknown };
+      let eventId: string;
       try {
-        sendRes = await withMatrixMutationAbort(
+        await this.refreshRoomState(vaultId, { signal: s });
+        const fileInfo: Record<string, unknown> = {
+          ...(encrypted.info as unknown as Record<string, unknown>),
+          url: mediaUri,
+        };
+        const content = {
+          msgtype: MsgType.File,
+          body: path,
+          filename: path,
+          "io.telecrypt.path": path,
+          info: { mimetype, size: data.byteLength },
+          file: fileInfo,
+        };
+
+        receipt.status = "uncertain";
+        await onReceipt?.({ ...receipt });
+        const sendRes = await withMatrixMutationAbort(
           () => this.client.sendEvent(vaultId, EventType.RoomMessage, content as never, txnId),
           s,
           "file upload",
         );
+        eventId = validateMatrixEventId(sendRes?.event_id, "file upload event ID");
       } catch (error) {
+        if (error instanceof UploadPartialError) throw error;
         throw new UploadPartialError("incomplete", receipt, error);
       }
-      const eventId = validateMatrixEventId(sendRes?.event_id, "file upload event ID");
       receipt.fileId = eventId;
       receipt.metadataEventId = eventId;
       receipt.status = "backup-pending";
-      await onReceipt?.({ ...receipt });
+      try {
+        await onReceipt?.({ ...receipt });
+      } catch (error) {
+        throw new UploadPartialError("incomplete", receipt, error);
+      }
       return { eventId, receipt };
     }, signal);
   }
@@ -1119,10 +1139,62 @@ export class TeleCryptIOStorage {
     const signal = options?.signal ?? options?.abortSignal;
     await this.keySafe.requireReady({ signal });
     if (signal?.aborted) throw new StorageError("operation cancelled");
-    await deleteOwnedMedia(this.client, mediaId, signal);
+    validateMatrixRoomId(vaultId, "vault ID");
+    let alreadyRedacted = false;
     if (fileId) {
-      validateMatrixRoomId(vaultId, "vault ID");
       validateMatrixEventId(fileId, "file event ID");
+      const self = this.client.getUserId();
+      if (!self) throw new StorageError("Matrix user identity is unavailable");
+      const room = this.getVaultRoom(vaultId);
+      if (!room) throw new StorageError("vault not found");
+      const rawEvents = await this.readAllVaultHistory(vaultId, signal);
+      const redacted = this.collectRedactedIds(rawEvents);
+      const raw = rawEvents.find((item) => item.event_id === fileId);
+      if (!raw) throw new StorageError("file event not found in vault");
+      alreadyRedacted = redacted.has(fileId);
+      if (!alreadyRedacted) {
+        if (raw.sender !== self) {
+          throw new StorageError("only the original uploader can clean up this file event");
+        }
+        const pl = room.currentState.getStateEvents(EventType.RoomPowerLevels, "")?.getContent();
+        const selfLevel =
+          (pl?.users as Record<string, number> | undefined)?.[self] ??
+          (pl?.users_default as number | undefined) ??
+          0;
+        const redactRequired = (pl?.redact as number | undefined) ?? 50;
+        if (selfLevel < redactRequired) {
+          throw new StorageError("insufficient permission to redact this file event");
+        }
+        if (raw.type !== EventType.RoomMessageEncrypted) {
+          throw new StorageError("file event is not an encrypted vault attachment");
+        }
+        const result = await this.decryptHistoryEvent(raw);
+        if (result.status === "redacted") {
+          alreadyRedacted = true;
+        } else {
+          if (result.status === "undecryptable") {
+            throw new UndecryptableFileError();
+          }
+          const content = result.event.getContent();
+          const eventMediaUrl =
+            isRecord(content) && content.msgtype === MsgType.File && isRecord(content.file)
+              ? content.file.url
+              : undefined;
+          const normalizedExpected = mediaId.includes("/") ? mediaId.split("/").at(-1) : mediaId;
+          const normalizedEvent =
+            typeof eventMediaUrl === "string"
+              ? eventMediaUrl.includes("/")
+                ? eventMediaUrl.split("/").at(-1)
+                : eventMediaUrl
+              : undefined;
+          if (!normalizedEvent || normalizedEvent !== normalizedExpected) {
+            throw new StorageError("file event does not match the specified media ID");
+          }
+        }
+      }
+    }
+    await deleteOwnedMedia(this.client, mediaId, signal);
+    if (fileId && !alreadyRedacted) {
       await withMatrixMutationAbort(() => redactFile(this.client, vaultId, fileId, signal), signal, "cleanup upload");
     }
   }
@@ -1336,11 +1408,16 @@ export class TeleCryptIOStorage {
     if (!crypto) throw new StorageError("crypto is not initialized");
 
     const verifiedSessions = new Set<string>();
+    let verifiedVersion: string | null = null;
     let deleted = false;
     try {
       await waitForCondition(async (s) => {
         const version = await crypto.getActiveSessionBackupVersion();
         if (!version) return null;
+        if (verifiedVersion !== version) {
+          verifiedSessions.clear();
+          verifiedVersion = version;
+        }
         for (const eventId of targets) {
           const raw = await this.client.fetchRoomEvent(vaultId, eventId);
           const ev = this.client.getEventMapper()(raw);
@@ -1385,6 +1462,12 @@ export class TeleCryptIOStorage {
             }
             throw error;
           }
+        }
+        // Confirm the active backup version remained stable across all verified sessions.
+        if ((await crypto.getActiveSessionBackupVersion()) !== version) {
+          verifiedSessions.clear();
+          verifiedVersion = null;
+          return null;
         }
         return true;
       }, { timeoutMs, signal });

@@ -394,7 +394,7 @@ async fn logout_fallback_refresh_and_cleanup_marker() {
             &json!({"ready":false,"pending":{"key":"secret","key_id":"key","content":{}}}),
         )
         .unwrap();
-    session::prepare_logout(&profile, false, false)
+    session::prepare_logout(&profile, false, false, false)
         .await
         .unwrap();
     assert!(profile.read::<Value>("session.json").unwrap().is_none());
@@ -850,14 +850,20 @@ async fn sdk_fixture() -> (tempfile::TempDir, MockServer, Opened) {
     profile.write("session.json", &s).unwrap();
     let client = restored_client(&profile, &s).await;
     let opened = Opened {
-        client,
+        client: Some(client),
         http: oidc::http().unwrap(),
         media_http: oidc::media_http().unwrap(),
         session: s,
         profile,
     };
     opened.sync().await.unwrap();
-    opened.client.encryption().backups().create().await.unwrap();
+    opened
+        .client()
+        .encryption()
+        .backups()
+        .create()
+        .await
+        .unwrap();
     (tmp, server, opened)
 }
 
@@ -957,7 +963,7 @@ async fn native_sqlite_encrypted_room_file_lifecycle() {
     opened.close().await.unwrap();
     let client = restored_client(&saved_profile, &saved_session).await;
     let mut opened = Opened {
-        client,
+        client: Some(client),
         http: oidc::http().unwrap(),
         media_http: oidc::media_http().unwrap(),
         session: saved_session,
@@ -1362,7 +1368,7 @@ async fn native_key_safe_setup_resume_confirm_and_restore() {
     fresh_profile.write("session.json", &new_session).unwrap();
     let client = restored_client(&fresh_profile, &new_session).await;
     let fresh = Opened {
-        client,
+        client: Some(client),
         http: oidc::http().unwrap(),
         media_http: oidc::media_http().unwrap(),
         session: new_session,
@@ -1371,7 +1377,7 @@ async fn native_key_safe_setup_resume_confirm_and_restore() {
     fresh.sync().await.unwrap();
     assert!(
         !fresh
-            .client
+            .client()
             .encryption()
             .cross_signing_status()
             .await
@@ -1413,7 +1419,7 @@ async fn cleanup_failure_retains_remote_logout_marker_without_reusing_tokens() {
     )
     .unwrap();
     assert!(
-        session::prepare_logout(&profile, false, false)
+        session::prepare_logout(&profile, false, false, false)
             .await
             .is_err()
     );
@@ -1428,7 +1434,7 @@ async fn cleanup_failure_retains_remote_logout_marker_without_reusing_tokens() {
     )
     .unwrap();
     assert!(
-        !session::prepare_logout(&profile, false, false)
+        !session::prepare_logout(&profile, false, false, false)
             .await
             .unwrap()
     );

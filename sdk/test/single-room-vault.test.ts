@@ -522,4 +522,62 @@ describe("single-room vault timeline folding & deletion", () => {
     await expect(declineInvite(storage, room.roomId)).rejects.toThrow(/pending vault invitation/i);
     expect(getTreeActionCapabilities(storage, room.roomId).deleteTree).toBe(false);
   });
+
+  it("validates event ownership and media match in cleanupFileUpload before deleting physical media", async () => {
+    const deleteCalls: string[] = [];
+    const { client, room } = makeMockClient({
+      messages: [
+        {
+          event_id: "$otherEvent",
+          sender: "@alice:stage.telecrypt.io",
+          type: EventType.RoomMessageEncrypted,
+        },
+      ],
+    });
+    const origAuthed = client.http.authedRequest;
+    (client.http as unknown as { authedRequest: typeof origAuthed }).authedRequest = (async (
+      method: unknown,
+      path: string,
+      query: unknown,
+      body: unknown,
+      opts: unknown,
+    ) => {
+      if (method === "DELETE") deleteCalls.push(path);
+      return origAuthed(method as never, path, query as never, body as never, opts as never);
+    }) as typeof origAuthed;
+    (client as unknown as { getEventMapper: () => unknown }).getEventMapper = () => (raw: Record<string, unknown>) => ({
+      getId: () => raw.event_id,
+      getSender: () => raw.sender,
+      getType: () => EventType.RoomMessage,
+      getContent: () => ({
+        msgtype: MsgType.File,
+        file: { url: "mxc://stage.telecrypt.io/DIFFERENTMEDIAIDABCDEFGH" },
+      }),
+      getTs: () => 1000,
+      isDecryptionFailure: () => false,
+      isRedacted: () => false,
+    });
+    const storage = new TeleCryptIOStorage(client, { persistentCryptoStore: false });
+    vi.spyOn(storage.keySafe, "requireReady").mockResolvedValue(undefined);
+
+    await expect(
+      storage.cleanupFileUpload(room.roomId, "mxc://stage.telecrypt.io/EXPECTEDMEDIAIDABCDEFGHI", "$otherEvent"),
+    ).rejects.toThrow(/does not match/i);
+    expect(deleteCalls).toEqual([]);
+  });
+
+  it("resumes forget in deleteVault when the vault room is already left and empty", async () => {
+    const { client, room } = makeMockClient({ messages: [] });
+    (room as unknown as { getMyMembership: () => string }).getMyMembership = () => "leave";
+    const forgetSpy = vi.fn().mockResolvedValue({});
+    const leaveSpy = vi.fn().mockResolvedValue({});
+    (client as unknown as Record<string, unknown>).forget = forgetSpy;
+    (client as unknown as Record<string, unknown>).leave = leaveSpy;
+    const storage = new TeleCryptIOStorage(client, { persistentCryptoStore: false });
+    vi.spyOn(storage.keySafe, "requireReady").mockResolvedValue(undefined);
+
+    await expect(deleteVault(storage, room.roomId)).resolves.toEqual({ id: room.roomId, deleted: true });
+    expect(leaveSpy).not.toHaveBeenCalled();
+    expect(forgetSpy).toHaveBeenCalledWith(room.roomId);
+  });
 });

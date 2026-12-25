@@ -101,10 +101,61 @@ export class DecryptionKeySafe {
       });
     } finally { database.close(); }
   }
+  private async userPendingRecoveryKey(write?: string | null): Promise<string | undefined> {
+    if (this.options.persistentCryptoStore === false || typeof indexedDB === "undefined") {
+      return undefined;
+    }
+    const userId = this.client.getUserId();
+    if (!userId) return undefined;
+    const dbName = `telecrypt-io-storage::${userId}::pending-key-safe`;
+    if (write === null) {
+      try {
+        await new Promise<void>((resolve) => {
+          const req = indexedDB.deleteDatabase(dbName);
+          req.onsuccess = () => resolve();
+          req.onerror = () => resolve();
+          req.onblocked = () => resolve();
+        });
+      } catch {
+        // Best-effort cleanup of user-scoped pending recovery key.
+      }
+      return undefined;
+    }
+    const database = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open(dbName, 1);
+      request.onupgradeneeded = () => {
+        if (!request.result.objectStoreNames.contains("state")) {
+          request.result.createObjectStore("state");
+        }
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    try {
+      return await new Promise<string | undefined>((resolve, reject) => {
+        const transaction = database.transaction("state", write !== undefined ? "readwrite" : "readonly");
+        const store = transaction.objectStore("state");
+        const request = write !== undefined ? store.put({ recoveryKey: write }, "pending") : store.get("pending");
+        transaction.oncomplete = () => {
+          const val = (write !== undefined ? { recoveryKey: write } : request.result) as { recoveryKey?: unknown } | undefined;
+          resolve(typeof val?.recoveryKey === "string" && val.recoveryKey ? val.recoveryKey : undefined);
+        };
+        transaction.onerror = () => reject(transaction.error);
+        transaction.onabort = () => reject(transaction.error ?? new Error("pending key safe persistence aborted"));
+      });
+    } finally {
+      database.close();
+    }
+  }
   private async save(value: LocalState): Promise<void> {
     this.invalidate();
     const previous = await this.local();
     await this.local(value);
+    if (value.recoveryKey) {
+      await this.userPendingRecoveryKey(value.recoveryKey).catch(() => undefined);
+    } else if (value.confirmed) {
+      await this.userPendingRecoveryKey(null).catch(() => undefined);
+    }
     try { await this.options.onKeySafeStateChanged?.(); }
     catch (error) {
       await this.local(previous);
@@ -210,6 +261,22 @@ export class DecryptionKeySafe {
       const { key, defaultKeyId, backup } = await this.topology(false, options.signal);
       this.active(options.signal);
       if (!key && !defaultKeyId && !backup) return { state: "setup-required" };
+      // Recover an unconfirmed first-time setup if the user closed their tab and signed in
+      // with a new device ID before confirming they saved the Recovery Key.
+      if (key) {
+        const recovered = await this.userPendingRecoveryKey().catch(() => undefined);
+        if (recovered) {
+          try {
+            const matches = await this.client.secretStorage.checkKey(decodeRecoveryKey(recovered), key[1]);
+            if (matches) {
+              await this.local({ recoveryKey: recovered });
+              return { state: "confirmation-required", recoveryKey: recovered };
+            }
+          } catch {
+            // Stale or unrelated pending key; ignore and fall through to normal status.
+          }
+        }
+      }
       if (local.confirmed && key?.[0] === local.keyId && backup?.version === local.backupVersion && await this.signingReady()) {
         await this.crypto().checkKeyBackupAndEnable();
         if (await this.crypto().getActiveSessionBackupVersion() === backup?.version) {
@@ -399,4 +466,64 @@ export class DecryptionKeySafe {
       }, options.signal);
     }, signal);
   }
+}
+
+async function readIndexedDbRecoveryKey(dbName: string, recordKey: string): Promise<boolean> {
+  if (typeof indexedDB === "undefined") return false;
+  return new Promise<boolean>((resolve) => {
+    let createdFresh = false;
+    const req = indexedDB.open(dbName, 1);
+    req.onupgradeneeded = () => {
+      createdFresh = true;
+      if (!req.result.objectStoreNames.contains("state")) {
+        req.result.createObjectStore("state");
+      }
+    };
+    req.onerror = () => resolve(true);
+    req.onblocked = () => resolve(true);
+    req.onsuccess = () => {
+      const db = req.result;
+      if (createdFresh) {
+        db.close();
+        try {
+          indexedDB.deleteDatabase(dbName);
+        } catch {
+          // Ignore best-effort cleanup of empty probe DB.
+        }
+        resolve(false);
+        return;
+      }
+      try {
+        const tx = db.transaction("state", "readonly");
+        const getReq = tx.objectStore("state").get(recordKey);
+        tx.oncomplete = () => {
+          const val = getReq.result as { recoveryKey?: unknown } | undefined;
+          db.close();
+          resolve(typeof val?.recoveryKey === "string" && val.recoveryKey.length > 0);
+        };
+        tx.onerror = () => {
+          db.close();
+          resolve(true);
+        };
+        tx.onabort = () => {
+          db.close();
+          resolve(true);
+        };
+      } catch {
+        db.close();
+        resolve(true);
+      }
+    };
+  });
+}
+
+/** Check persisted IndexedDB Key Safe records without constructing a full Matrix client. */
+export async function hasPersistedUnconfirmedKeySafe(account: {
+  userId: string;
+  deviceId: string;
+}): Promise<boolean> {
+  const deviceDb = `telecrypt-io-storage::${account.userId}::${account.deviceId}::key-safe`;
+  if (await readIndexedDbRecoveryKey(deviceDb, "setup")) return true;
+  const userDb = `telecrypt-io-storage::${account.userId}::pending-key-safe`;
+  return readIndexedDbRecoveryKey(userDb, "pending");
 }

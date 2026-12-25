@@ -1,6 +1,8 @@
 import { clearPendingUpload, clearPendingUploadsForTarget, loadPendingUploads } from "./pendingUploads";
-import { backedUpMutation, settleBackupTargets, backupTargetKey, type BackupTarget, StorageError, type TeleCryptIOStorage } from "@telecrypt-io/storage";
+import { backedUpMutation, settleBackupTargets, backupTargetKey, hasPersistedUnconfirmedKeySafe, type BackupTarget, StorageError, type TeleCryptIOStorage } from "@telecrypt-io/storage";
 import type { Session } from "./session";
+
+export { hasPersistedUnconfirmedKeySafe };
 
 type Target = BackupTarget;
 interface PendingBackup {
@@ -161,58 +163,6 @@ export function hasPersistedPendingBackups(
   } catch {
     return true;
   }
-}
-
-export async function hasPersistedUnconfirmedKeySafe(
-  account: Pick<Session, "userId" | "deviceId">,
-): Promise<boolean> {
-  if (typeof indexedDB === "undefined") return false;
-  const dbName = `telecrypt-io-storage::${account.userId}::${account.deviceId}::key-safe`;
-  return new Promise<boolean>((resolve) => {
-    let createdFresh = false;
-    const req = indexedDB.open(dbName, 1);
-    req.onupgradeneeded = () => {
-      createdFresh = true;
-      if (!req.result.objectStoreNames.contains("state")) {
-        req.result.createObjectStore("state");
-      }
-    };
-    req.onerror = () => resolve(true);
-    req.onblocked = () => resolve(true);
-    req.onsuccess = () => {
-      const db = req.result;
-      if (createdFresh) {
-        db.close();
-        try {
-          indexedDB.deleteDatabase(dbName);
-        } catch {
-          // Ignore best-effort cleanup of empty probe DB.
-        }
-        resolve(false);
-        return;
-      }
-      try {
-        const tx = db.transaction("state", "readonly");
-        const getReq = tx.objectStore("state").get("setup");
-        tx.oncomplete = () => {
-          const val = getReq.result as { recoveryKey?: unknown } | undefined;
-          db.close();
-          resolve(typeof val?.recoveryKey === "string" && val.recoveryKey.length > 0);
-        };
-        tx.onerror = () => {
-          db.close();
-          resolve(true);
-        };
-        tx.onabort = () => {
-          db.close();
-          resolve(true);
-        };
-      } catch {
-        db.close();
-        resolve(true);
-      }
-    };
-  });
 }
 
 export function forgetDeletedBackup(storage: TeleCryptIOStorage, treeId: string, fileId?: string): void {

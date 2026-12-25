@@ -20,6 +20,20 @@ work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 endpoint=https://1tuq0.upcloudobjects.com
 region=europe-2
+export AWS_DEFAULT_REGION="$region"
+export AWS_EC2_METADATA_DISABLED=true
+export AWS_CONFIG_FILE="${AWS_CONFIG_FILE:-$work/upcloud-aws-config}"
+if [[ ! -f "$AWS_CONFIG_FILE" ]]; then
+  cat >"$AWS_CONFIG_FILE" <<EOF
+[default]
+region = $region
+request_checksum_calculation = when_required
+response_checksum_validation = when_required
+s3 =
+  addressing_style = path
+  signature_version = s3v4
+EOF
+fi
 base="s3://$bucket"
 public_url="https://$public_host"
 metadata="source-commit=$source_sha,source-ref=$source_ref"

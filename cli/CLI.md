@@ -73,7 +73,7 @@ The password stays in the credentials file.
 ```sh
 telecrypt-io storage login --homeserver <url> --server-name <name> [--no-browser]
 telecrypt-io storage whoami
-telecrypt-io storage logout [--abandon-unconfirmed-recovery-key]
+telecrypt-io storage logout [--abandon-unconfirmed-recovery-key] [--abandon-inaccessible-uploads] [--local]
 ```
 
 Login discovers the OIDC issuer through Matrix auth metadata or Matrix well-known,
@@ -101,8 +101,13 @@ endpoint. `whoami` returns `userId`, `deviceId`, `homeserver`, and `keySafe.stat
 Logout refuses any unacknowledged pending upload receipt and protects an unconfirmed
 Recovery Key. Use `key-safe setup --output <new-file>` and `confirm-saved` first.
 The explicit `--abandon-unconfirmed-recovery-key` option permits abandoning that
-pending key; it does not bypass unacknowledged uploads or unsettled backups. Logout
-settles native key backup (including any `event-acknowledged-backup-pending` receipts),
+pending key; `--abandon-inaccessible-uploads` abandons pending upload receipts
+for vaults you can no longer access; `--local` clears local CLI profile state
+directly without contacting the server when tokens are already revoked, locked,
+or offline (still respecting unconfirmed key and upload guards unless explicitly
+abandoned). When no room-key backup needs settlement, logout proceeds directly
+to revocation without reopening the Matrix SDK. Otherwise logout settles native
+key backup (including any `event-acknowledged-backup-pending` receipts),
 stops the complete SDK runtime, then reloads the latest persisted session under the
 same profile lock. It revokes access and refresh tokens independently at the saved
 MAS revocation endpoint. Each confirmed revocation is saved for retries. Without
@@ -228,9 +233,10 @@ Delete first calls the synchronous owner endpoint
 `DELETE /_matrix/client/unstable/io.telecrypt/media/{media_id}`. `200` and
 `404 M_NOT_FOUND` confirm absent media. Invalid IDs (`400`), forbidden ownership
 (`403`), and retryable storage failure (`503`) retain the event and produce clear
-errors. Only after physical deletion succeeds is the original attachment redacted
-first, hiding the file immediately; replacement events are then redacted. An
-interrupted redaction can be retried through cleanup with its event ID.
+errors. Only after physical deletion succeeds are rename replacement events redacted
+first, followed by the original attachment event last, so any partial failure stays
+cleanly retryable with the original file ID. An interrupted redaction can also be
+retried through cleanup with its event ID.
 
 Receipts are private named `upload-*.json` files with `vaultId`, `mediaId`, optional
 `eventId`, transaction ID, and outcome. They survive interrupted uploads and backup

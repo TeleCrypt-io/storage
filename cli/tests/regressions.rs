@@ -207,6 +207,11 @@ async fn logout_preparation_and_revocation_handle_sigint_and_sigterm() {
                 .mount(&server)
                 .await;
             let waiting_path = if phase == "prepare" {
+                private_json(
+                    root.path(),
+                    "backup-pending.json",
+                    &json!({"pending": true}),
+                );
                 Mock::given(method("GET"))
                     .and(path("/_matrix/client/versions"))
                     .respond_with(
