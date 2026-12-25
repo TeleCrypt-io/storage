@@ -1,6 +1,6 @@
 [package]
 name = "telecrypt-io"
-version = "0.5.6"
+version = "0.5.7"
 edition = "2024"
 rust-version = "1.96"
 description = "Encrypted Matrix vaults from a single Linux executable"
@@ -22,7 +22,6 @@ rpassword = "7"
 scraper = "0.26"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net", "io-util", "signal"] }
@@ -30,6 +29,7 @@ url = { version = "2", features = ["serde"] }
 zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
+sha2 = "0.10"
 wiremock = "0.6"
 
 [profile.release]

@@ -22,18 +22,29 @@ fn private_json(root: &Path, name: &str, data: &Value) {
 }
 
 fn authority(base: &str) -> Value {
-    json!({"issuer":base,"authorization_endpoint":format!("{base}/authorize"),"token_endpoint":format!("{base}/token"),"registration_endpoint":format!("{base}/register-client"),"revocation_endpoint":format!("{base}/revoke"),"device_authorization_endpoint":null})
+    json!({"issuer":format!("{base}/"),"authorization_endpoint":format!("{base}/authorize"),"token_endpoint":format!("{base}/token"),"registration_endpoint":format!("{base}/register-client"),"revocation_endpoint":format!("{base}/revoke"),"device_authorization_endpoint":null})
 }
 
 async fn discovery(server: &MockServer) {
+    let base = server.uri();
     Mock::given(method("GET"))
-        .and(path("/_matrix/client/v1/auth_metadata"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"issuer":server.uri()})))
+        .and(path("/_matrix/client/versions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"versions":["v1.15"]})))
         .mount(server)
         .await;
     Mock::given(method("GET"))
-        .and(path("/.well-known/openid-configuration"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(authority(&server.uri())))
+        .and(path("/_matrix/client/v1/auth_metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "issuer": format!("{base}/"),
+            "authorization_endpoint": format!("{base}/authorize"),
+            "token_endpoint": format!("{base}/token"),
+            "registration_endpoint": format!("{base}/register-client"),
+            "revocation_endpoint": format!("{base}/revoke"),
+            "response_types_supported": ["code"],
+            "response_modes_supported": ["query", "fragment"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "code_challenge_methods_supported": ["S256"]
+        })))
         .mount(server)
         .await;
 }
@@ -216,9 +227,10 @@ async fn logout_preparation_and_revocation_handle_sigint_and_sigterm() {
                     .and(path("/_matrix/client/versions"))
                     .respond_with(
                         ResponseTemplate::new(200)
-                            .set_body_json(json!({"versions":["v1.13"]}))
+                            .set_body_json(json!({"versions":["v1.15"]}))
                             .set_delay(Duration::from_secs(30)),
                     )
+                    .with_priority(1)
                     .mount(&server)
                     .await;
                 "/_matrix/client/versions"

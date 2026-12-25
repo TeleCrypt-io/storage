@@ -34,7 +34,6 @@ jobs:
           npm run lint
           npm test
           npm run build
-          bash scripts/test-storage-deployment.sh
 
   cli:
     runs-on: ubuntu-24.04

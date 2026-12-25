@@ -14,7 +14,7 @@
 //! Whenever upgrading MAS in infra-salt, re-verify these routes and form fields
 //! against the new MAS release and update this module if MAS changed them.
 use crate::{
-    oidc::{self, Session},
+    oidc,
     output::{Context, Error, Result},
     profile::{Profile, new_private_file},
 };
@@ -378,40 +378,16 @@ pub async fn run(profile: &Profile, options: Options) -> Result<Value> {
         }
         return Err(err);
     }
-    const DEVICE_REDIRECT: &str = "https://telecrypt.io/";
-    let client_id =
-        oidc::get_or_register_client(&client, profile, &authority, DEVICE_REDIRECT).await?;
-    let mut session = Session {
-        homeserver: options.homeserver,
-        server_name: options.server_name,
-        authority,
-        client_id,
-        device_id: oidc::random_id(16)?,
-        user_id: None,
-        access_token: String::new(),
-        refresh_token: None,
-        expires_at: 0,
-    };
-    let grant = match oidc::device_grant(&client, &session).await {
-        Ok(grant) => grant,
-        Err(err)
-            if matches!(
-                err.details["code"].as_str(),
-                Some("invalid_client" | "unauthorized_client")
-            ) =>
-        {
-            oidc::evict_cached_client(profile, &session.authority.issuer, DEVICE_REDIRECT)?;
-            session.client_id =
-                oidc::get_or_register_client(&client, profile, &session.authority, DEVICE_REDIRECT)
-                    .await?;
-            oidc::device_grant(&client, &session).await?
-        }
-        Err(err) => return Err(err),
-    };
-    browser.approve(&grant.user_code).await?;
-    oidc::finish_device(&client, &mut session, &grant, profile).await?;
-    let expected = format!("@{username}:{}", session.server_name);
-    oidc::verify_identity(&client, &mut session, profile, Some(&expected)).await?;
+    let expected = format!("@{username}:{}", options.server_name);
+    let session = oidc::device_login(
+        profile,
+        &client,
+        options.homeserver,
+        options.server_name,
+        Some(&expected),
+        |_uri, code| async move { browser.approve(&code).await },
+    )
+    .await?;
     Ok(
         json!({"userId":session.user_id,"deviceId":session.device_id,"homeserver":session.homeserver,"credentialsFile":options.credentials_file,"keySafe":{"state":"setup-or-restore-required"}}),
     )

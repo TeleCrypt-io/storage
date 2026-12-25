@@ -34,13 +34,11 @@ The `Release Storage clients` workflow validates and publishes annotated Web and
 to GitHub Releases using the shared release scripts, and publishes `storage-sdk-v*` tags to npm
 and GitHub Releases via manual `workflow_dispatch`. It does not deploy the Web application.
 
-The `Deploy Storage Web` workflow publishes Storage to UpCloud Object Storage.
-Pushes to `stage` build and publish that exact commit. Manual dispatches run from `main`; Stage
-defaults to the current `stage` head, while Production requires a `storage-web-vX.Y.Z` release tag.
-When a release tag is supplied, the workflow publishes its verified `.tar.gz` archive without
-building it again.
+The `Deploy Storage Web` workflow publishes Storage to UpCloud Object Storage via manual
+`workflow_dispatch` from `main`. Both Stage and Production deploy an annotated
+`storage-web-vX.Y.Z` release tag by verifying and rendering its attested `.tar.gz` archive
+without rebuilding it.
 
-Release workflows prepare and test with read-only permissions, then publish prepared artifacts in
-separate jobs. UI tags resolve to a commit once; checkout and toolchain selection use that commit.
-`prepare-storage-release.sh` verifies and renders without destination credentials;
-`publish-storage-release.sh` uploads the prepared directory with credentials supplied only to that step.
+Release workflows prepare and verify with read-only permissions, then publish prepared artifacts
+in separate jobs; `publish-storage-release.sh` uploads the prepared directory with credentials
+supplied only to that step.

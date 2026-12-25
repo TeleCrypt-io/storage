@@ -1,6 +1,6 @@
 {
   "name": "@telecrypt-io/storage",
-  "version": "0.14.4",
+  "version": "0.14.5",
   "license": "BUSL-1.1",
   "type": "module",
   "packageManager": "npm@11.19.0",
@@ -31,11 +31,7 @@
     "build": "tsc",
     "lint": "oxlint -c ../.oxlintrc.json src test",
     "test": "vitest run",
-    "test:unit": "vitest run --config vitest.unit.config.ts",
-    "test:watch": "vitest",
-    "synapse:up": "./throwaway_synapse/up.sh",
-    "synapse:fresh": "./throwaway_synapse/up.sh --fresh",
-    "synapse:down": "./throwaway_synapse/down.sh"
+    "test:watch": "vitest"
   },
   "dependencies": {
     "matrix-encrypt-attachment": "1.0.3",

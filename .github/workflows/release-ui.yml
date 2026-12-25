@@ -1,8 +1,6 @@
 name: Deploy Storage Web
 
 on:
-  push:
-    branches: [stage]
   workflow_dispatch:
     inputs:
       environment:
@@ -12,26 +10,27 @@ on:
         default: stage
         options: [stage, production]
       release_tag:
-        description: Annotated storage-web release tag (required for Production)
+        description: Annotated storage-web-vX.Y.Z release tag
         type: string
-        required: false
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: storage-${{ github.event_name == 'push' && 'stage' || inputs.environment || 'stage' }}
+  group: storage-${{ inputs.environment }}
   cancel-in-progress: false
 
 jobs:
   prepare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
     permissions:
       contents: read
       attestations: read
     env:
-      DEPLOY_ENV: ${{ github.event_name == 'push' && 'stage' || inputs.environment || 'stage' }}
+      DEPLOY_ENV: ${{ inputs.environment }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,71 +39,71 @@ jobs:
           persist-credentials: false
 
       - id: selection
-        name: Pin the requested application source
+        name: Validate and pin the requested release tag
         shell: bash
-        env:
-          RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
         run: |
-          bash scripts/select-storage-release.sh \
-            "$GITHUB_EVENT_NAME" "$GITHUB_REF" "$GITHUB_SHA" \
-            "$DEPLOY_ENV" "$RELEASE_TAG_INPUT" >>"$GITHUB_OUTPUT"
-          printf 'deploy_env=%s\n' "$DEPLOY_ENV" >>"$GITHUB_OUTPUT"
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          case "$DEPLOY_ENV" in
+            stage) server_name=stage.telecrypt.io ;;
+            production) server_name=telecrypt.io ;;
+            *) echo "invalid environment: $DEPLOY_ENV" >&2; exit 2 ;;
+          esac
+          case "$RELEASE_TAG" in
+            storage-web-v*) version="${RELEASE_TAG#storage-web-v}" ;;
+            *) echo 'release_tag must use storage-web-vX.Y.Z' >&2; exit 2 ;;
+          esac
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          test "$(git cat-file -t "refs/tags/$RELEASE_TAG")" = tag
+          source_sha="$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
+          {
+            printf 'source_sha=%s\n' "$source_sha"
+            printf 'server_name=%s\n' "$server_name"
+            printf 'version=%s\n' "$version"
+          } >>"$GITHUB_OUTPUT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.selection.outputs.source_sha }}
           path: source
-          fetch-depth: 0
           persist-credentials: false
-
-      - name: Verify the selected commit before reading toolchain metadata
-        env:
-          SOURCE_SHA: ${{ steps.selection.outputs.source_sha }}
-        run: test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: source/.node-version
-          cache: npm
-          cache-dependency-path: source/package-lock.json
+          package-manager-cache: false
 
-      - if: steps.selection.outputs.source_kind == 'branch'
-        name: Pin npm to the selected source version
-        shell: bash
-        run: |
-          set -euo pipefail
-          npm_version="$(node -p 'require("./source/package.json").packageManager.replace(/^npm@/u, "")')"
-          npm install --global "npm@$npm_version"
-          test "$(npm --version)" = "$npm_version"
-
-      - if: steps.selection.outputs.source_kind == 'branch'
-        name: Validate selected branch with its locked dependencies
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd source
-          test "$(node --version)" = "v$(cat .node-version)"
-          npm ci --ignore-scripts --no-fund --no-audit
-          npm run build:sdk
-          npm run lint:sdk
-          npm run test:sdk
-          npm run lint
-          npm test
-          rm -rf -- dist
-          npm run build
-          bash scripts/test-storage-deployment.sh
-
-      - name: Render and verify the selected application
+      - name: Verify attested release archive and render environment config
         shell: bash
         env:
           SOURCE_SHA: ${{ steps.selection.outputs.source_sha }}
-          SOURCE_METADATA_REF: ${{ steps.selection.outputs.metadata_source_ref }}
-          SOURCE_KIND: ${{ steps.selection.outputs.source_kind }}
-          RELEASE_TAG: ${{ steps.selection.outputs.tag }}
+          SERVER_NAME: ${{ steps.selection.outputs.server_name }}
+          VERSION: ${{ steps.selection.outputs.version }}
         run: |
-          bash scripts/prepare-storage-release.sh \
-            "$DEPLOY_ENV" "$SOURCE_KIND" "$RELEASE_TAG" "$SOURCE_SHA" \
-            "$SOURCE_METADATA_REF" source prepared
+          set -euo pipefail
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          archive="$work/storage-web-${VERSION}.tar.gz"
+          gh release download "$RELEASE_TAG" --repo TeleCrypt-io/storage \
+            --pattern "$(basename "$archive")" --dir "$work"
+          gh attestation verify "$archive" --repo TeleCrypt-io/storage \
+            --signer-workflow TeleCrypt-io/storage/.github/workflows/release.yml \
+            --source-ref "refs/tags/$RELEASE_TAG" --source-digest "$SOURCE_SHA"
+          mkdir -p prepared
+          tar -xzf "$archive" -C prepared
+          node source/scripts/render-deployment.mjs prepared "$SERVER_NAME"
+          test "$(jq -er '.serverName' prepared/config.json)" = "$SERVER_NAME"
+          for file in index.html config.json; do
+            if grep -Eq '__SERVER_NAME__|__TELECRYPT_' "prepared/$file"; then
+              printf 'deployment placeholder remains in %s\n' "$file" >&2
+              exit 1
+            fi
+          done
+          public_assets_origin="$(jq -er '.origin' source/public-assets.json)"
+          grep -Fq "connect-src 'self' https:" prepared/index.html
+          grep -Fq "$public_assets_origin" prepared/index.html
+          grep -Fq 'Content-Security-Policy' prepared/index.html
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
@@ -113,9 +112,9 @@ jobs:
           if-no-files-found: error
 
     outputs:
-      deploy_env: ${{ steps.selection.outputs.deploy_env }}
+      deploy_env: ${{ inputs.environment }}
       source_sha: ${{ steps.selection.outputs.source_sha }}
-      source_ref: ${{ steps.selection.outputs.metadata_source_ref }}
+      source_ref: ${{ inputs.release_tag }}
       workflow_sha: ${{ github.sha }}
 
   upload-stage:

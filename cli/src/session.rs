@@ -2,14 +2,9 @@ use crate::{
     files, keysafe,
     oidc::{self, Session},
     output::{Context, Error, Result},
-    profile::{Profile, private_dir},
+    profile::Profile,
 };
-use matrix_sdk::{
-    Client, SessionMeta, SessionTokens,
-    authentication::matrix::MatrixSession,
-    config::{RequestConfig, SyncSettings},
-    encryption::{BackupDownloadStrategy, EncryptionSettings},
-};
+use matrix_sdk::{Client, config::SyncSettings};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -29,55 +24,17 @@ impl Opened {
             .as_ref()
             .expect("opened Matrix client is initialized")
     }
+
     async fn build_client(
         http: &reqwest::Client,
         profile: &Profile,
         session: &Session,
     ) -> Result<Client> {
-        let db = profile.path("db");
-        private_dir(&db)?;
-        let client = Client::builder()
-            .homeserver_url(&session.homeserver)
-            .sqlite_store(db, None)
-            .http_client(http.clone())
-            .request_config(
-                RequestConfig::default()
-                    .timeout(Duration::from_secs(30))
-                    .retry_limit(2),
-            )
-            .with_encryption_settings(EncryptionSettings {
-                auto_enable_cross_signing: false,
-                auto_enable_backups: false,
-                backup_download_strategy: BackupDownloadStrategy::AfterDecryptionFailure,
-            })
-            .with_room_key_recipient_strategy(
-                matrix_sdk_crypto::CollectStrategy::IdentityBasedStrategy,
-            )
-            .build()
-            .await
-            .context("cannot open native Matrix SQLite stores")?;
-        // Refresh is explicitly performed against the persisted OIDC authority.
-        // Do not hand MAS refresh tokens to the Matrix /refresh endpoint.
+        let client =
+            oidc::build_client(http, &session.homeserver, Some(&profile.path("db"))).await?;
         client
-            .matrix_auth()
-            .restore_session(
-                MatrixSession {
-                    meta: SessionMeta {
-                        user_id: session
-                            .user_id
-                            .as_ref()
-                            .unwrap()
-                            .parse()
-                            .context("invalid saved Matrix user ID")?,
-                        device_id: session.device_id.as_str().into(),
-                    },
-                    tokens: SessionTokens {
-                        access_token: session.access_token.clone(),
-                        refresh_token: None,
-                    },
-                },
-                Default::default(),
-            )
+            .oauth()
+            .restore_session(session.oauth_session()?, Default::default())
             .await
             .context("cannot restore Matrix device from SQLite")?;
         client
@@ -97,50 +54,48 @@ impl Opened {
         }
         let http = oidc::http()?;
         let media_http = oidc::media_http()?;
-        let mut session = Session::load(profile)?;
+        let session = Session::load(profile)?;
         if session.user_id.is_none() {
             return Err(Error::new(
                 "login identity is unconfirmed; run logout to revoke the pending session",
             ));
         }
-        session.refresh(&http, profile, false).await?;
         let client = Self::build_client(&http, profile, &session).await?;
-        let opened = Self {
+        let mut opened = Self {
             client: Some(client),
             http,
             media_http,
             session,
             profile: profile.clone(),
         };
+        opened.refresh_tokens(false).await?;
         if initial_sync {
             opened.sync().await?;
         }
         Ok(opened)
     }
 
+    async fn refresh_tokens(&mut self, force: bool) -> Result<bool> {
+        let client = self
+            .client
+            .as_ref()
+            .expect("opened Matrix client is initialized")
+            .clone();
+        self.session.refresh_on(&client, &self.profile, force).await
+    }
+
     pub async fn refresh_for_retry(&mut self) -> Result<()> {
-        self.session
-            .refresh(&self.http, &self.profile, true)
-            .await?;
-        // Drop the previous Client before reopening the same SQLite store directory.
-        self.client.take();
-        self.client = Some(Self::build_client(&self.http, &self.profile, &self.session).await?);
+        self.refresh_tokens(true).await?;
         self.sync().await?;
         Ok(())
     }
 
     pub async fn refresh_if_needed(&mut self) -> Result<bool> {
-        if self.session.expires_at > oidc::now().saturating_add(120) {
-            return Ok(false);
+        if self.refresh_tokens(false).await? {
+            self.sync().await?;
+            return Ok(true);
         }
-        self.session
-            .refresh(&self.http, &self.profile, false)
-            .await?;
-        // Drop the previous Client before reopening the same SQLite store directory.
-        self.client.take();
-        self.client = Some(Self::build_client(&self.http, &self.profile, &self.session).await?);
-        self.sync().await?;
-        Ok(true)
+        Ok(false)
     }
 
     pub async fn sync(&self) -> Result<()> {

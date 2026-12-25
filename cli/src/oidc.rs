@@ -1,19 +1,41 @@
-//! Public MAS OAuth endpoints. Authority is discovered, persisted, and checked;
+//! Public MAS OAuth endpoints backed by `matrix-sdk`'s native `Client::oauth()`.
+//! Authority is discovered, origin-checked, persisted, and verified on refresh;
 //! passwords never enter Matrix login or a proprietary authentication endpoint.
 use crate::{
     output::{Context, Error, Result},
-    profile::Profile,
+    profile::{Profile, private_dir},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use reqwest::{Client, Method, Response};
+use matrix_sdk::{
+    Client, SessionMeta, SessionTokens,
+    authentication::oauth::{
+        ClientId, ClientRegistrationData, DeviceCodeLoginError, OAuthSession, UserSession,
+        registration::{ApplicationType, ClientMetadata, Localized, OAuthGrantType},
+    },
+    config::RequestConfig,
+    encryption::{BackupDownloadStrategy, EncryptionSettings},
+    ruma::{
+        ServerName,
+        api::client::discovery::get_authorization_server_metadata::v1::AuthorizationServerMetadata,
+        serde::Raw,
+    },
+    utils::UrlOrQuery,
+};
+use reqwest::{Method, Response};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use sha2::Digest;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use serde_json::Value;
+use std::{
+    future::Future,
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use url::Url;
 
-pub fn http() -> Result<Client> {
-    Client::builder()
+const CLIENT_URI: &str = "https://telecrypt.io/";
+const DEVICE_REDIRECT: &str = "https://telecrypt.io/";
+
+pub fn http() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .user_agent("telecrypt-io/".to_owned() + env!("CARGO_PKG_VERSION"))
@@ -23,8 +45,8 @@ pub fn http() -> Result<Client> {
 
 /// Media transfer client: bounded connect and read-idle timeouts without a 30s total ceiling
 /// so 128 MiB uploads and downloads succeed on modest links while stalled connections fail.
-pub fn media_http() -> Result<Client> {
-    Client::builder()
+pub fn media_http() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(30))
         .read_timeout(Duration::from_secs(60))
@@ -67,96 +89,135 @@ pub struct Authority {
     pub issuer: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
-    pub registration_endpoint: String,
+    #[serde(default)]
+    pub registration_endpoint: Option<String>,
     pub revocation_endpoint: Option<String>,
     pub device_authorization_endpoint: Option<String>,
 }
 
-pub async fn discover(client: &Client, homeserver: &str, server_name: &str) -> Result<Authority> {
+impl Authority {
+    fn from_metadata(meta: &AuthorizationServerMetadata) -> Result<Self> {
+        let issuer_url = endpoint(meta.issuer.as_str())?;
+        if issuer_url.query().is_some() {
+            return Err(Error::new("invalid OIDC issuer"));
+        }
+        for url in [
+            &meta.authorization_endpoint,
+            &meta.token_endpoint,
+            &meta.revocation_endpoint,
+        ]
+        .into_iter()
+        .chain(meta.registration_endpoint.as_ref())
+        .chain(meta.device_authorization_endpoint.as_ref())
+        {
+            let ep = endpoint(url.as_str())?;
+            if ep.origin() != issuer_url.origin() {
+                return Err(Error::new(
+                    "OIDC discovered endpoint origin does not match issuer origin",
+                ));
+            }
+        }
+        Ok(Self {
+            issuer: meta.issuer.to_string(),
+            authorization_endpoint: meta.authorization_endpoint.to_string(),
+            token_endpoint: meta.token_endpoint.to_string(),
+            registration_endpoint: meta.registration_endpoint.as_ref().map(ToString::to_string),
+            revocation_endpoint: Some(meta.revocation_endpoint.to_string()),
+            device_authorization_endpoint: meta
+                .device_authorization_endpoint
+                .as_ref()
+                .map(ToString::to_string),
+        })
+    }
+
+    fn matches_discovered(&self, discovered: &Self) -> bool {
+        self.issuer == discovered.issuer
+            && self.authorization_endpoint == discovered.authorization_endpoint
+            && self.token_endpoint == discovered.token_endpoint
+            && self.registration_endpoint == discovered.registration_endpoint
+            && (self.revocation_endpoint.is_none()
+                || self.revocation_endpoint == discovered.revocation_endpoint)
+            && self.device_authorization_endpoint == discovered.device_authorization_endpoint
+    }
+}
+
+pub async fn build_client(
+    http: &reqwest::Client,
+    homeserver: &str,
+    db: Option<&Path>,
+) -> Result<Client> {
     let base = endpoint(homeserver)?;
     if base.path() != "/" || base.query().is_some() {
         return Err(Error::new("homeserver must be an origin URL"));
     }
-    let mut issuer = None;
-    for path in [
-        "/_matrix/client/v1/auth_metadata",
-        "/_matrix/client/unstable/org.matrix.msc2965/auth_metadata",
-        "/.well-known/matrix/client",
-    ] {
-        let response = client
-            .get(base.join(path).context("invalid discovery path")?)
-            .send()
-            .await
-            .context("Matrix auth discovery request failed")?;
-        if response.status().as_u16() == 404 {
-            continue;
-        }
-        let data = response_json(response, "Matrix auth discovery").await?;
-        issuer = data["issuer"]
-            .as_str()
-            .or_else(|| data["m.authentication"]["issuer"].as_str())
-            .or_else(|| data["org.matrix.msc2965.authentication"]["issuer"].as_str())
-            .map(str::to_owned);
-        if issuer.is_some() {
-            break;
-        }
+    let mut builder = Client::builder()
+        .homeserver_url(homeserver)
+        .http_client(http.clone())
+        .request_config(
+            RequestConfig::default()
+                .timeout(Duration::from_secs(30))
+                .retry_limit(2),
+        )
+        .with_encryption_settings(EncryptionSettings {
+            auto_enable_cross_signing: false,
+            auto_enable_backups: false,
+            backup_download_strategy: BackupDownloadStrategy::AfterDecryptionFailure,
+        })
+        .with_room_key_recipient_strategy(
+            matrix_sdk_crypto::CollectStrategy::IdentityBasedStrategy,
+        );
+    if let Some(db) = db {
+        private_dir(db)?;
+        builder = builder.sqlite_store(db, None);
     }
-    if issuer.is_none() {
-        matrix_sdk::ruma::ServerName::parse(server_name).context("invalid Matrix server name")?;
-        let url = endpoint(&format!("https://{server_name}/.well-known/matrix/client"))?;
-        let response = client
-            .get(url)
-            .send()
-            .await
-            .context("Matrix server discovery failed")?;
-        let data = response_json(response, "Matrix server discovery").await?;
-        issuer = data["m.authentication"]["issuer"]
-            .as_str()
-            .or_else(|| data["org.matrix.msc2965.authentication"]["issuer"].as_str())
-            .map(str::to_owned);
+    builder
+        .build()
+        .await
+        .context("cannot initialize Matrix SDK client")
+}
+
+pub async fn discover_on(
+    client: &Client,
+    homeserver: &str,
+    server_name: &str,
+) -> Result<Authority> {
+    let base = endpoint(homeserver)?;
+    if base.path() != "/" || base.query().is_some() {
+        return Err(Error::new("homeserver must be an origin URL"));
     }
-    let issuer = issuer.ok_or_else(|| {
-        Error::new("homeserver did not advertise an OIDC issuer; no authority will be guessed")
-    })?;
-    let issuer_url = endpoint(&issuer)?;
-    if issuer_url.query().is_some() {
-        return Err(Error::new("invalid OIDC issuer"));
-    }
-    let discovery = format!(
-        "{}/.well-known/openid-configuration",
-        issuer.trim_end_matches('/')
+    ServerName::parse(server_name).context("invalid Matrix server name")?;
+    let meta = client
+        .oauth()
+        .server_metadata()
+        .await
+        .context("OIDC discovery failed")?;
+    Authority::from_metadata(&meta)
+}
+
+pub async fn discover(
+    http: &reqwest::Client,
+    homeserver: &str,
+    server_name: &str,
+) -> Result<Authority> {
+    let client = build_client(http, homeserver, None).await?;
+    discover_on(&client, homeserver, server_name).await
+}
+
+fn client_metadata(redirect_uri: &str) -> Result<Raw<ClientMetadata>> {
+    let mut meta = ClientMetadata::new(
+        ApplicationType::Native,
+        vec![
+            OAuthGrantType::AuthorizationCode {
+                redirect_uris: vec![
+                    Url::parse(redirect_uri).context("invalid OAuth redirect URI")?,
+                ],
+            },
+            OAuthGrantType::DeviceCode,
+        ],
+        Localized::new(Url::parse(CLIENT_URI).expect("constant client URI"), []),
     );
-    let data = response_json(
-        client
-            .get(endpoint(&discovery)?)
-            .send()
-            .await
-            .context("OIDC discovery failed")?,
-        "OIDC discovery",
-    )
-    .await?;
-    if data["issuer"].as_str() != Some(&issuer) {
-        return Err(Error::new("OIDC issuer does not match Matrix discovery"));
-    }
-    let authority: Authority =
-        serde_json::from_value(data).context("OIDC metadata lacks required endpoints")?;
-    for value in [
-        &authority.authorization_endpoint,
-        &authority.token_endpoint,
-        &authority.registration_endpoint,
-    ]
-    .into_iter()
-    .chain(authority.revocation_endpoint.as_ref())
-    .chain(authority.device_authorization_endpoint.as_ref())
-    {
-        let ep = endpoint(value)?;
-        if ep.origin() != issuer_url.origin() {
-            return Err(Error::new(
-                "OIDC discovered endpoint origin does not match issuer origin",
-            ));
-        }
-    }
-    Ok(authority)
+    meta.client_name = Some(Localized::new("TeleCrypt.io CLI".to_owned(), []));
+    Raw::new(&meta).context("cannot encode OAuth client metadata")
 }
 
 pub async fn response_json(response: Response, operation: &str) -> Result<Value> {
@@ -221,65 +282,89 @@ impl Session {
         Ok(s)
     }
 
-    pub async fn refresh(&mut self, client: &Client, profile: &Profile, force: bool) -> Result<()> {
+    pub fn oauth_session(&self) -> Result<OAuthSession> {
+        let user_id = self
+            .user_id
+            .as_ref()
+            .ok_or_else(|| Error::new("session lacks confirmed Matrix user ID"))?
+            .parse()
+            .context("invalid saved Matrix user ID")?;
+        Ok(OAuthSession {
+            client_id: ClientId::new(self.client_id.clone()),
+            user: UserSession {
+                meta: SessionMeta {
+                    user_id,
+                    device_id: self.device_id.as_str().into(),
+                },
+                tokens: SessionTokens {
+                    access_token: self.access_token.clone(),
+                    refresh_token: self.refresh_token.clone(),
+                },
+            },
+        })
+    }
+
+    pub async fn refresh_on(
+        &mut self,
+        client: &Client,
+        profile: &Profile,
+        force: bool,
+    ) -> Result<bool> {
+        if !force && self.expires_at > now().saturating_add(120) {
+            return Ok(false);
+        }
+        if self.refresh_token.is_none() {
+            return Err(Error::new("access token cannot be refreshed; log in again"));
+        }
+        let discovered = discover_on(client, &self.homeserver, &self.server_name).await?;
+        if !self.authority.matches_discovered(&discovered) {
+            return Err(Error::new(
+                "OIDC authority or endpoints changed; session retained for inspection",
+            ));
+        }
+        client
+            .oauth()
+            .refresh_access_token()
+            .await
+            .context("OIDC token refresh failed")?;
+        let tokens = client
+            .session_tokens()
+            .ok_or_else(|| Error::new("OIDC response lacks access token"))?;
+        if tokens.access_token.is_empty() {
+            return Err(Error::new("OIDC response lacks access token"));
+        }
+        self.access_token = tokens.access_token;
+        self.refresh_token = tokens.refresh_token;
+        self.expires_at = now().saturating_add(300);
+        profile.write("session.json", self)?;
+        Ok(true)
+    }
+
+    pub async fn refresh(
+        &mut self,
+        http: &reqwest::Client,
+        profile: &Profile,
+        force: bool,
+    ) -> Result<()> {
         if !force && self.expires_at > now().saturating_add(120) {
             return Ok(());
         }
         if self.refresh_token.is_none() {
             return Err(Error::new("access token cannot be refreshed; log in again"));
         }
-        let discovered = discover(client, &self.homeserver, &self.server_name).await?;
-        if discovered != self.authority {
-            return Err(Error::new(
-                "OIDC authority or endpoints changed; session retained for inspection",
-            ));
-        }
-        let scope = format!(
-            "urn:matrix:client:api:* urn:matrix:client:device:{}",
-            self.device_id
-        );
-        let fields = [
-            ("scope", scope.as_str()),
-            ("grant_type", "refresh_token"),
-            ("refresh_token", self.refresh_token.as_deref().unwrap()),
-            ("client_id", &self.client_id),
-        ];
-        let data = response_json(
-            client
-                .post(endpoint(&self.authority.token_endpoint)?)
-                .form(&fields)
-                .send()
-                .await
-                .context("OIDC token refresh request failed")?,
-            "OIDC token refresh",
-        )
-        .await?;
-        self.apply_tokens(&data)?;
-        profile.write("session.json", self)
-    }
-
-    fn apply_tokens(&mut self, data: &Value) -> Result<()> {
-        if !data["token_type"]
-            .as_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case("bearer"))
-        {
-            return Err(Error::new("OIDC response is not a bearer token"));
-        }
-        self.access_token = data["access_token"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| Error::new("OIDC response lacks access token"))?
-            .into();
-        if let Some(refresh) = data["refresh_token"].as_str() {
-            self.refresh_token = Some(refresh.into());
-        }
-        self.expires_at = now().saturating_add(data["expires_in"].as_u64().unwrap_or(300));
+        let client = build_client(http, &self.homeserver, None).await?;
+        client
+            .oauth()
+            .restore_session(self.oauth_session()?, Default::default())
+            .await
+            .context("cannot restore OAuth session for refresh")?;
+        self.refresh_on(&client, profile, force).await?;
         Ok(())
     }
 
     pub async fn request(
         &self,
-        client: &Client,
+        client: &reqwest::Client,
         method: Method,
         path: &str,
         body: Option<&Value>,
@@ -299,25 +384,30 @@ impl Session {
     }
 }
 
-pub async fn get_or_register_client(
-    client: &Client,
-    profile: &Profile,
-    authority: &Authority,
-    redirect_uri: &str,
-) -> Result<String> {
-    let key = format!("{}\n{redirect_uri}", authority.issuer);
-    let mut cache: std::collections::BTreeMap<String, String> =
+fn cached_client_id(profile: &Profile, issuer: &str, redirect_uri: &str) -> Result<Option<String>> {
+    let key = format!("{issuer}\n{redirect_uri}");
+    let cache: std::collections::BTreeMap<String, String> =
         profile.read("oidc-clients.json")?.unwrap_or_default();
-    if let Some(id) = cache.get(&key).filter(|s| !s.is_empty()) {
-        return Ok(id.clone());
-    }
-    let id = register_client(client, authority, redirect_uri).await?;
-    cache.insert(key, id.clone());
-    profile.write("oidc-clients.json", &cache)?;
-    Ok(id)
+    Ok(cache.get(&key).filter(|s| !s.is_empty()).cloned())
 }
 
-pub fn evict_cached_client(profile: &Profile, issuer: &str, redirect_uri: &str) -> Result<()> {
+fn save_cached_client_id(
+    profile: &Profile,
+    issuer: &str,
+    redirect_uri: &str,
+    client_id: &str,
+) -> Result<()> {
+    let key = format!("{issuer}\n{redirect_uri}");
+    let mut cache: std::collections::BTreeMap<String, String> =
+        profile.read("oidc-clients.json")?.unwrap_or_default();
+    if cache.get(&key).map(String::as_str) != Some(client_id) {
+        cache.insert(key, client_id.to_owned());
+        profile.write("oidc-clients.json", &cache)?;
+    }
+    Ok(())
+}
+
+fn evict_cached_client(profile: &Profile, issuer: &str, redirect_uri: &str) -> Result<()> {
     let key = format!("{issuer}\n{redirect_uri}");
     let mut cache: std::collections::BTreeMap<String, String> =
         profile.read("oidc-clients.json")?.unwrap_or_default();
@@ -327,144 +417,179 @@ pub fn evict_cached_client(profile: &Profile, issuer: &str, redirect_uri: &str) 
     Ok(())
 }
 
-pub async fn register_client(
+fn persist_pending_tokens(
     client: &Client,
+    profile: &Profile,
+    homeserver: &str,
+    server_name: &str,
     authority: &Authority,
-    redirect_uri: &str,
-) -> Result<String> {
-    let data = json!({"application_type":"native", "client_name":"TeleCrypt.io CLI", "client_uri":"https://telecrypt.io/", "redirect_uris":[redirect_uri], "grant_types":["authorization_code","refresh_token","urn:ietf:params:oauth:grant-type:device_code"], "response_types":["code"], "token_endpoint_auth_method":"none"});
-    let result = response_json(
-        client
-            .post(endpoint(&authority.registration_endpoint)?)
-            .json(&data)
-            .send()
-            .await
-            .context("OIDC client registration failed")?,
-        "OIDC client registration",
-    )
-    .await?;
-    result["client_id"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| Error::new("OIDC client registration returned no client ID"))
+    device_id: &str,
+) {
+    if let (Some(tokens), Some(client_id)) = (client.session_tokens(), client.oauth().client_id()) {
+        let pending = Session {
+            homeserver: homeserver.to_owned(),
+            server_name: server_name.to_owned(),
+            authority: authority.clone(),
+            client_id: client_id.as_str().to_owned(),
+            device_id: device_id.to_owned(),
+            user_id: None,
+            access_token: tokens.access_token,
+            refresh_token: tokens.refresh_token,
+            expires_at: now().saturating_add(300),
+        };
+        let _ = profile.write("session.json", &pending);
+    }
 }
 
-pub struct DeviceGrant {
-    pub device_code: String,
-    pub user_code: String,
-    pub uri: String,
-    pub interval: u64,
-    pub expires: u64,
-}
-
-pub async fn device_grant(client: &Client, s: &Session) -> Result<DeviceGrant> {
-    let url = s
-        .authority
-        .device_authorization_endpoint
-        .as_ref()
-        .ok_or_else(|| Error::new("OIDC issuer does not offer device authorization"))?;
-    let scope = format!(
-        "urn:matrix:client:api:* urn:matrix:client:device:{}",
-        s.device_id
-    );
-    let data = response_json(
-        client
-            .post(endpoint(url)?)
-            .form(&[("client_id", &s.client_id), ("scope", &scope)])
-            .send()
-            .await
-            .context("OIDC device authorization failed")?,
-        "OIDC device authorization",
-    )
-    .await?;
-    let field = |key: &str| {
-        data[key]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| Error::new("OIDC device authorization is incomplete"))
+async fn finalize_oauth_session(
+    client: &Client,
+    profile: &Profile,
+    homeserver: String,
+    server_name: String,
+    authority: Authority,
+    device_id: String,
+    expected_user: Option<&str>,
+) -> Result<Session> {
+    let full = client
+        .oauth()
+        .full_session()
+        .ok_or_else(|| Error::new("OAuth login did not produce a Matrix session"))?;
+    let mut session = Session {
+        homeserver,
+        server_name,
+        authority,
+        client_id: full.client_id.as_str().to_owned(),
+        device_id,
+        user_id: None,
+        access_token: full.user.tokens.access_token,
+        refresh_token: full.user.tokens.refresh_token,
+        expires_at: now().saturating_add(300),
     };
-    let uri = data["verification_uri_complete"]
-        .as_str()
-        .or_else(|| data["verification_uri"].as_str())
-        .ok_or_else(|| Error::new("OIDC device authorization lacks verification URL"))?;
-    let verify_url = endpoint(uri)?;
-    if verify_url.origin() != endpoint(&s.authority.issuer)?.origin() {
-        return Err(Error::new(
-            "OIDC verification URL origin does not match issuer origin",
-        ));
-    }
-    Ok(DeviceGrant {
-        device_code: field("device_code")?,
-        user_code: field("user_code")?,
-        uri: uri.into(),
-        interval: data["interval"].as_u64().unwrap_or(5).max(1),
-        expires: now() + data["expires_in"].as_u64().unwrap_or(300).min(600),
-    })
-}
-
-pub async fn finish_device(
-    client: &Client,
-    s: &mut Session,
-    grant: &DeviceGrant,
-    profile: &Profile,
-) -> Result<()> {
-    let mut interval = grant.interval;
-    while now() < grant.expires {
-        let response = client
-            .post(endpoint(&s.authority.token_endpoint)?)
-            .form(&[
-                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                ("device_code", &grant.device_code),
-                ("client_id", &s.client_id),
-            ])
-            .send()
-            .await
-            .context("OIDC device token request failed")?;
-        match response_json(response, "OIDC device authorization").await {
-            Ok(data) => {
-                s.apply_tokens(&data)?;
-                profile.write("session.json", s)?;
-                return Ok(());
-            }
-            Err(e) if e.details["code"] == "authorization_pending" => {}
-            Err(e) if e.details["code"] == "slow_down" => interval += 5,
-            Err(e) => return Err(e),
-        }
-        tokio::time::sleep(Duration::from_secs(interval.min(60))).await;
-    }
-    Err(Error::new("OIDC device authorization expired"))
-}
-
-pub async fn verify_identity(
-    client: &Client,
-    s: &mut Session,
-    profile: &Profile,
-    expected: Option<&str>,
-) -> Result<()> {
-    let data = s
-        .request(
-            client,
-            Method::GET,
-            "/_matrix/client/v3/account/whoami",
-            None,
-        )
-        .await?;
-    let user = data["user_id"]
-        .as_str()
-        .ok_or_else(|| Error::new("Matrix did not confirm user identity"))?;
-    let parsed =
-        matrix_sdk::ruma::UserId::parse(user).context("Matrix returned invalid user identity")?;
-    if parsed.server_name().as_str() != s.server_name
-        || expected.is_some_and(|e| e != user)
-        || data["device_id"].as_str() != Some(&s.device_id)
+    profile.write("session.json", &session)?;
+    let whoami = client
+        .whoami()
+        .await
+        .context("Matrix did not confirm user identity")?;
+    let user = whoami.user_id.as_str();
+    if whoami.user_id.server_name().as_str() != session.server_name
+        || expected_user.is_some_and(|e| e != user)
+        || whoami.device_id.as_deref().map(AsRef::as_ref) != Some(session.device_id.as_str())
     {
         return Err(Error::new(
             "Matrix identity does not match the requested account/device; run logout to revoke this pending session",
         ));
     }
-    s.user_id = Some(user.into());
-    profile.write("session.json", s)
+    session.user_id = Some(user.to_owned());
+    profile.write("session.json", &session)?;
+    client
+        .encryption()
+        .wait_for_e2ee_initialization_tasks()
+        .await;
+    Ok(session)
+}
+
+fn is_invalid_client_error(err: &DeviceCodeLoginError) -> bool {
+    matches!(err, DeviceCodeLoginError::DeviceAuthorization(inner) if {
+        let msg = inner.to_string();
+        msg.contains("invalid_client") || msg.contains("unauthorized_client")
+    })
+}
+
+pub async fn device_login<F, Fut>(
+    profile: &Profile,
+    http: &reqwest::Client,
+    homeserver: String,
+    server_name: String,
+    expected_user: Option<&str>,
+    on_code: F,
+) -> Result<Session>
+where
+    F: FnOnce(Url, String) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let db = profile.path("db");
+    let device_id = random_id(16)?;
+    let mut client = build_client(http, &homeserver, Some(&db)).await?;
+    let authority = discover_on(&client, &homeserver, &server_name).await?;
+    if authority.device_authorization_endpoint.is_none() {
+        return Err(Error::new(
+            "OIDC issuer does not offer device authorization",
+        ));
+    }
+    let reg_data = ClientRegistrationData::new(client_metadata(DEVICE_REDIRECT)?);
+    let cached = cached_client_id(profile, &authority.issuer, DEVICE_REDIRECT)?;
+    let login = if let Some(cached_id) = cached {
+        client
+            .oauth()
+            .restore_registered_client(ClientId::new(cached_id));
+        match client
+            .oauth()
+            .login_with_device_code(Some(device_id.as_str().into()), None, None)
+            .await
+        {
+            Ok(login) => login,
+            Err(err) if is_invalid_client_error(&err) => {
+                evict_cached_client(profile, &authority.issuer, DEVICE_REDIRECT)?;
+                drop(client);
+                client = build_client(http, &homeserver, Some(&db)).await?;
+                discover_on(&client, &homeserver, &server_name).await?;
+                client
+                    .oauth()
+                    .login_with_device_code(Some(device_id.as_str().into()), Some(reg_data), None)
+                    .await
+                    .context("OIDC device authorization failed")?
+            }
+            Err(err) => return Err(err).context("OIDC device authorization failed"),
+        }
+    } else {
+        client
+            .oauth()
+            .login_with_device_code(Some(device_id.as_str().into()), Some(reg_data), None)
+            .await
+            .context("OIDC device authorization failed")?
+    };
+    if let Some(client_id) = client.oauth().client_id() {
+        save_cached_client_id(
+            profile,
+            &authority.issuer,
+            DEVICE_REDIRECT,
+            client_id.as_str(),
+        )?;
+    }
+    let verify_url = endpoint(
+        login
+            .verification_uri_complete()
+            .unwrap_or_else(|| login.verification_uri())
+            .as_str(),
+    )?;
+    if verify_url.origin() != endpoint(&authority.issuer)?.origin() {
+        return Err(Error::new(
+            "OIDC verification URL origin does not match issuer origin",
+        ));
+    }
+    let user_code = login.user_code().to_owned();
+    on_code(verify_url, user_code).await?;
+    if let Err(err) = login.finish().await {
+        persist_pending_tokens(
+            &client,
+            profile,
+            &homeserver,
+            &server_name,
+            &authority,
+            &device_id,
+        );
+        return Err(err).context("OIDC device authorization failed");
+    }
+    finalize_oauth_session(
+        &client,
+        profile,
+        homeserver,
+        server_name,
+        authority,
+        device_id,
+        expected_user,
+    )
+    .await
 }
 
 pub fn open_browser(uri: &str) {
@@ -502,125 +627,151 @@ pub(super) async fn login_with_opener(
             "profile already has session/logout state; run logout first",
         ));
     }
-    let client = http()?;
-    let authority = discover(&client, &homeserver, &server_name).await?;
-    let mut session = Session {
+    let http = http()?;
+    if no_browser {
+        return device_login(
+            profile,
+            &http,
+            homeserver,
+            server_name,
+            None,
+            |uri, code| async move {
+                eprintln!("Open {uri} and enter code {code}");
+                Ok(())
+            },
+        )
+        .await;
+    }
+
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let db = profile.path("db");
+    let client = build_client(&http, &homeserver, Some(&db)).await?;
+    let authority = discover_on(&client, &homeserver, &server_name).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("cannot bind OAuth loopback callback")?;
+    let redirect = format!(
+        "http://{}/callback",
+        listener
+            .local_addr()
+            .context("cannot inspect OAuth callback")?
+    );
+    let device_id = random_id(16)?;
+    let reg_data = ClientRegistrationData::new(client_metadata(&redirect)?);
+    let auth = client
+        .oauth()
+        .login(
+            Url::parse(&redirect).context("invalid OAuth redirect URI")?,
+            Some(device_id.as_str().into()),
+            Some(reg_data),
+            None,
+        )
+        .build()
+        .await
+        .context("OAuth authorization setup failed")?;
+    eprintln!("Open {}", auth.url);
+    opener(&auth.url);
+    let expected_state = auth.state.secret().to_owned();
+    let expected_issuer = Url::parse(&authority.issuer).ok();
+    let callback_url = tokio::time::timeout(Duration::from_secs(300), async {
+        loop {
+            let (mut stream, _) = listener.accept().await.context("OAuth callback failed")?;
+            let mut bytes = Vec::new();
+            let mut reader = BufReader::new((&mut stream).take(16384));
+            let read = tokio::time::timeout(
+                Duration::from_secs(5),
+                reader.read_until(b'\n', &mut bytes),
+            )
+            .await;
+            drop(reader);
+            let Ok(Ok(n)) = read else {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            let Ok(request_text) = std::str::from_utf8(&bytes) else {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                continue;
+            };
+            let line = request_text.lines().next().unwrap_or("");
+            let Some(target) = line
+                .strip_prefix("GET ")
+                .and_then(|s| s.split_once(' '))
+                .map(|(s, _)| s)
+            else {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                continue;
+            };
+            let Ok(url) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                continue;
+            };
+            let fields: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+            if url.path() != "/callback" || fields.get("state") != Some(&expected_state) {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                continue;
+            }
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 34\r\nConnection: close\r\n\r\nYou can close this browser window.",
+                )
+                .await;
+            if let Some(iss) = fields.get("iss")
+                && Url::parse(iss).ok() != expected_issuer
+            {
+                return Err(Error::new("OAuth callback issuer mismatch"));
+            }
+            return Ok(url);
+        }
+    })
+    .await
+    .context("OAuth browser approval timed out")??;
+
+    if let Err(err) = client
+        .oauth()
+        .finish_login(UrlOrQuery::Url(callback_url))
+        .await
+    {
+        persist_pending_tokens(
+            &client,
+            profile,
+            &homeserver,
+            &server_name,
+            &authority,
+            &device_id,
+        );
+        return Err(err).context("OAuth code exchange failed");
+    }
+    finalize_oauth_session(
+        &client,
+        profile,
         homeserver,
         server_name,
         authority,
-        client_id: String::new(),
-        device_id: random_id(16)?,
-        user_id: None,
-        access_token: String::new(),
-        refresh_token: None,
-        expires_at: 0,
-    };
-    if no_browser {
-        const DEVICE_REDIRECT: &str = "https://telecrypt.io/";
-        session.client_id =
-            get_or_register_client(&client, profile, &session.authority, DEVICE_REDIRECT).await?;
-        let grant = match device_grant(&client, &session).await {
-            Ok(grant) => grant,
-            Err(err)
-                if matches!(
-                    err.details["code"].as_str(),
-                    Some("invalid_client" | "unauthorized_client")
-                ) =>
-            {
-                evict_cached_client(profile, &session.authority.issuer, DEVICE_REDIRECT)?;
-                session.client_id =
-                    get_or_register_client(&client, profile, &session.authority, DEVICE_REDIRECT)
-                        .await?;
-                device_grant(&client, &session).await?
-            }
-            Err(err) => return Err(err),
-        };
-        eprintln!("Open {} and enter code {}", grant.uri, grant.user_code);
-        finish_device(&client, &mut session, &grant, profile).await?;
-    } else {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .context("cannot bind OAuth loopback callback")?;
-        let redirect = format!(
-            "http://{}/callback",
-            listener
-                .local_addr()
-                .context("cannot inspect OAuth callback")?
-        );
-        session.client_id = register_client(&client, &session.authority, &redirect).await?;
-        let verifier = random_id(32)?;
-        let challenge = URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()));
-        let state = random_id(32)?;
-        let mut auth = endpoint(&session.authority.authorization_endpoint)?;
-        let scope = format!(
-            "urn:matrix:client:api:* urn:matrix:client:device:{}",
-            session.device_id
-        );
-        auth.query_pairs_mut().extend_pairs([
-            ("response_type", "code"),
-            ("client_id", &session.client_id),
-            ("redirect_uri", &redirect),
-            ("scope", &scope),
-            ("state", &state),
-            ("code_challenge", challenge.as_str()),
-            ("code_challenge_method", "S256"),
-        ]);
-        eprintln!("Open {auth}");
-        opener(&auth);
-        let code = tokio::time::timeout(Duration::from_secs(300), async {
-            loop {
-                let (mut stream, _) = listener.accept().await.context("OAuth callback failed")?;
-                let mut bytes = Vec::new();
-                let mut reader = BufReader::new((&mut stream).take(16384));
-                let read = tokio::time::timeout(Duration::from_secs(5), reader.read_until(b'\n', &mut bytes)).await;
-                drop(reader);
-                let Ok(Ok(n)) = read else {
-                    let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-                    continue;
-                };
-                if n == 0 {
-                    continue;
-                }
-                let Ok(request_text) = std::str::from_utf8(&bytes) else {
-                    let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-                    continue;
-                };
-                let line = request_text.lines().next().unwrap_or("");
-                let Some(target) = line.strip_prefix("GET ").and_then(|s| s.split_once(' ')).map(|(s, _)| s) else {
-                    let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-                    continue;
-                };
-                let Ok(url) = Url::parse(&format!("http://127.0.0.1{target}")) else {
-                    let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-                    continue;
-                };
-                let fields: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
-                if url.path() != "/callback" || fields.get("state") != Some(&state) { let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await; continue; }
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 34\r\nConnection: close\r\n\r\nYou can close this browser window.").await;
-                if fields.get("iss").is_some_and(|iss| iss != &session.authority.issuer) { return Err(Error::new("OAuth callback issuer mismatch")); }
-                return fields.get("code").cloned().ok_or_else(|| Error::new("OAuth authorization was rejected"));
-            }
-        }).await.context("OAuth browser approval timed out")??;
-        let data = response_json(
-            client
-                .post(endpoint(&session.authority.token_endpoint)?)
-                .form(&[
-                    ("grant_type", "authorization_code"),
-                    ("client_id", &session.client_id),
-                    ("redirect_uri", &redirect),
-                    ("code", &code),
-                    ("code_verifier", verifier.as_str()),
-                ])
-                .send()
-                .await
-                .context("OAuth code exchange failed")?,
-            "OAuth code exchange",
-        )
-        .await?;
-        session.apply_tokens(&data)?;
-        profile.write("session.json", &session)?;
-    }
-    verify_identity(&client, &mut session, profile, None).await?;
-    Ok(session)
+        device_id,
+        None,
+    )
+    .await
 }

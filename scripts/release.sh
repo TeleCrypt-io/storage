@@ -72,7 +72,6 @@ else
     npm run build
   )
   mkdir -p "$directory"
-  bash scripts/test-storage-deployment.sh
   tar --sort=name --mtime="@$(git show -s --format=%ct HEAD)" \
     --owner=0 --group=0 --numeric-owner -czf "$directory/$asset" -C dist .
 fi

@@ -33,10 +33,10 @@ fn session(server: &MockServer) -> Session {
         homeserver: base.clone(),
         server_name: "example.test".into(),
         authority: Authority {
-            issuer: base.clone(),
+            issuer: format!("{base}/"),
             authorization_endpoint: format!("{base}/authorize"),
             token_endpoint: format!("{base}/token"),
-            registration_endpoint: format!("{base}/register-client"),
+            registration_endpoint: Some(format!("{base}/register-client")),
             revocation_endpoint: Some(format!("{base}/revoke")),
             device_authorization_endpoint: Some(format!("{base}/device")),
         },
@@ -50,18 +50,34 @@ fn session(server: &MockServer) -> Session {
 }
 
 async fn discovery(server: &MockServer, s: &Session) {
+    let rev = s
+        .authority
+        .revocation_endpoint
+        .clone()
+        .unwrap_or_else(|| format!("{}/revoke", server.uri()));
     Mock::given(method("GET"))
-        .and(path("/_matrix/client/v1/auth_metadata"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({"issuer":s.authority.issuer})),
-        )
+        .and(path("/_matrix/client/versions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"versions":["v1.15"]})))
         .mount(server)
         .await;
     Mock::given(method("GET"))
-        .and(path("/.well-known/openid-configuration"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(serde_json::to_value(&s.authority).unwrap()),
-        )
+        .and(path("/_matrix/client/v1/auth_metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "issuer": s.authority.issuer,
+            "authorization_endpoint": s.authority.authorization_endpoint,
+            "token_endpoint": s.authority.token_endpoint,
+            "registration_endpoint": s.authority.registration_endpoint,
+            "revocation_endpoint": rev,
+            "device_authorization_endpoint": s.authority.device_authorization_endpoint,
+            "response_types_supported": ["code"],
+            "response_modes_supported": ["query", "fragment"],
+            "grant_types_supported": [
+                "authorization_code",
+                "refresh_token",
+                "urn:ietf:params:oauth:grant-type:device_code"
+            ],
+            "code_challenge_methods_supported": ["S256"]
+        })))
         .mount(server)
         .await;
 }
@@ -510,7 +526,7 @@ async fn registration_forms_email_and_credentials_before_network() {
         let fields: std::collections::HashMap<_,_> = url::form_urlencoded::parse(body.as_bytes()).into_owned().collect();
         let scope = fields.get("scope").unwrap();
         *capture.lock().unwrap() = scope.split("urn:matrix:client:device:").nth(1).unwrap().split_whitespace().next().unwrap().into();
-        ResponseTemplate::new(200).set_body_json(json!({"device_code":"private-device","user_code":"ABCD-EFGH","verification_uri":format!("{server_uri}/link"),"expires_in":300}))
+        ResponseTemplate::new(200).set_body_json(json!({"device_code":"private-device","user_code":"ABCD-EFGH","verification_uri":format!("{server_uri}/link"),"expires_in":300,"interval":1}))
     }).with_priority(1).mount(&server).await;
     let capture = captured_device.clone();
     Mock::given(method("GET"))
@@ -679,20 +695,8 @@ async fn restored_client(profile: &Profile, session: &Session) -> matrix_sdk::Cl
         .await
         .unwrap();
     client
-        .matrix_auth()
-        .restore_session(
-            matrix_sdk::authentication::matrix::MatrixSession {
-                meta: matrix_sdk::SessionMeta {
-                    user_id: session.user_id.as_ref().unwrap().parse().unwrap(),
-                    device_id: session.device_id.as_str().into(),
-                },
-                tokens: matrix_sdk::SessionTokens {
-                    access_token: session.access_token.clone(),
-                    refresh_token: None,
-                },
-            },
-            Default::default(),
-        )
+        .oauth()
+        .restore_session(session.oauth_session().unwrap(), Default::default())
         .await
         .unwrap();
     client
@@ -721,11 +725,9 @@ async fn sdk_fixture() -> (tempfile::TempDir, MockServer, Opened) {
         .await;
     Mock::given(method("GET"))
         .and(path("/_matrix/client/versions"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(
-                json!({"versions":["v1.11","v1.12","v1.13"],"unstable_features":{}}),
-            ),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"versions":["v1.11","v1.12","v1.13","v1.15"],"unstable_features":{}}),
+        ))
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -1903,17 +1905,22 @@ async fn bounded_media_download_rejects_oversized_payloads() {
 async fn oidc_discover_rejects_cross_origin_endpoints() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/_matrix/client/v1/auth_metadata"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"issuer": server.uri()})))
+        .and(path("/_matrix/client/versions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"versions":["v1.15"]})))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path("/.well-known/openid-configuration"))
+        .and(path("/_matrix/client/v1/auth_metadata"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "issuer": server.uri(),
+            "issuer": format!("{}/", server.uri()),
             "authorization_endpoint": "https://evil.example/authorize",
             "token_endpoint": format!("{}/token", server.uri()),
             "registration_endpoint": format!("{}/register", server.uri()),
+            "revocation_endpoint": format!("{}/revoke", server.uri()),
+            "response_types_supported": ["code"],
+            "response_modes_supported": ["query", "fragment"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "code_challenge_methods_supported": ["S256"]
         })))
         .mount(&server)
         .await;

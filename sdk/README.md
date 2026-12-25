@@ -29,13 +29,5 @@ From the repository root:
 npm ci --ignore-scripts
 npm -w sdk run build
 npm -w sdk run lint
-npm -w sdk run test:unit
-```
-
-To run functional tests against the local disposable Synapse + MAS stack:
-
-```bash
-npm -w sdk run synapse:up
 npm -w sdk run test
-npm -w sdk run synapse:down
 ```
